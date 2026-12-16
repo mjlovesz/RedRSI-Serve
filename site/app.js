@@ -1,5 +1,6 @@
 // Copyright 2026 RedRSI Team, RAI Studio (Xiaohongshu Inc.)
 // SPDX-License-Identifier: Apache-2.0
+// ott6: 站点观测台新增诊断报告与分析计划展示（兼容 RedRSI-Serve 原有 Apache-2.0 协议）
 
 (function () {
   "use strict";
@@ -355,6 +356,97 @@
     `;
   }
 
+  // ott6: 新增函数：在站点观测台中渲染持久化的诊断报告、分析计划与任务笔记摘要
+  function renderDiagnosisPlan(run) {
+    const diag = run && run.diagnosis_report;
+    const plan = run && run.analysis_plan;
+    if (!diag && !plan) return "";
+    const zh = getLang() === "zh";
+    const d = diag || {};
+    const p = plan || {};
+    const base = d.baseline || {};
+    const wf = base.stage_waterfall || {};
+    const roof = base.roofline || {};
+    const obj = p.objective || {};
+    const proto = p.search_protocol || {};
+    const diagnoses = (d.diagnoses || []).slice(-8).reverse();
+    const directives = (p.doctor_directives || []).slice(-4).reverse();
+    const latestPlans = Object.values(p.latest_by_agent || {});
+    const plans = (latestPlans.length ? latestPlans : (p.plans || []).slice(-8)).slice(-10);
+    const notes = p.task_notes || {};
+    const hot = (d.hotspots || []).slice(0, 5);
+
+    const diagHtml = diagnoses.map((x) => {
+      const meta = [x.source || "", x.kind || "", x.agent_id || x.role || "",
+        (x.round !== undefined && x.round !== null) ? `R${x.round}` : ""].filter(Boolean).map(escapeHtml).join(" · ");
+      return `<div style="border:1px solid var(--border,#d8dee9);border-radius:8px;padding:8px 10px;margin-bottom:7px;">
+        <div style="font-size:0.74rem;color:var(--text-muted);display:flex;justify-content:space-between;gap:8px;">
+          <span>${meta || "diagnosis"}</span><span>${escapeHtml(x.status || "")}</span>
+        </div>
+        <div style="font-size:0.83rem;margin-top:3px;">${escapeHtml(x.diagnosis || "")}</div>
+        ${x.next_round_directive && x.next_round_directive !== x.diagnosis ? `<div style="font-size:0.76rem;color:var(--text-muted);margin-top:3px;">${zh ? "指令" : "Directive"}: ${escapeHtml(x.next_round_directive)}</div>` : ""}
+      </div>`;
+    }).join("") || `<div style="font-size:0.8rem;color:var(--text-muted);">${zh ? "暂无诊断事件" : "No diagnosis events yet."}</div>`;
+
+    const directiveHtml = directives.map((x) =>
+      `<div style="border-left:3px solid #f59e0b;padding:5px 9px;margin-bottom:6px;font-size:0.8rem;">
+        <div style="font-weight:700;">${escapeHtml(x.agent_id || x.role || "")} · R${escapeHtml(x.round ?? "—")} · ${escapeHtml(x.root_cause_category || "")}</div>
+        <div>${escapeHtml(x.diagnosis || "")}</div>
+        <div style="color:var(--text-muted);">${zh ? "下一轮指令" : "Next directive"}: ${escapeHtml(x.next_round_directive || "")}</div>
+      </div>`).join("");
+
+    const planHtml = plans.map((x) =>
+      `<div style="border:1px solid var(--border,#d8dee9);border-radius:8px;padding:8px 10px;margin-bottom:7px;">
+        <div style="font-size:0.74rem;color:var(--text-muted);display:flex;justify-content:space-between;gap:8px;">
+          <span>${escapeHtml(x.agent_id || x.role || "")} · R${escapeHtml(x.round ?? "—")}</span>
+          <span>${escapeHtml(x.source || "analyze")}${x.eval_mode ? " · " + escapeHtml(x.eval_mode) : ""}</span>
+        </div>
+        <div style="font-size:0.83rem;margin-top:3px;">${escapeHtml(x.summary || x.diagnosis || "")}</div>
+        ${x.target_scope ? `<div style="font-size:0.74rem;font-family:var(--font-mono);color:#14b8a6;margin-top:3px;word-break:break-all;">${escapeHtml(x.target_scope)}</div>` : ""}
+      </div>`).join("") || `<div style="font-size:0.8rem;color:var(--text-muted);">${zh ? "暂无分析计划" : "No analysis plans yet."}</div>`;
+
+    const facts = (notes.confirmed_facts || []).slice(-8).reverse();
+    const falsified = (notes.falsified_hypotheses || []).slice(-8).reverse();
+    const clues = (notes.open_clues || []).slice(-8);
+    const noteList = (arr, empty) => arr.length
+      ? `<ul style="margin:4px 0 0;padding-left:17px;font-size:0.79rem;line-height:1.45;">${arr.map((v) => `<li style="margin-bottom:4px;">${escapeHtml(v)}</li>`).join("")}</ul>`
+      : `<div style="font-size:0.78rem;color:var(--text-muted);">${empty}</div>`;
+
+    return `
+      <div class="milestone-spotlight" style="margin-bottom:12px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <strong>🔎 ${zh ? "诊断报告与分析计划" : "Diagnosis Report & Analysis Plan"}</strong>
+          <span style="font-size:0.76rem;color:var(--text-muted);">analysis_report.json / analysis_plan.json</span>
+        </div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px;font-size:0.78rem;">
+          <span class="meta-chip">${zh ? "主瓶颈" : "Bottleneck"}: ${escapeHtml(base.primary_bottleneck_stage || obj.primary_bottleneck_stage || "—")}</span>
+          ${wf.estimated_prefill_share_pct !== undefined ? `<span class="meta-chip">Prefill ~${escapeHtml(wf.estimated_prefill_share_pct)}% / Decode ~${escapeHtml(wf.estimated_decode_share_pct ?? "—")}%</span>` : ""}
+          ${roof.sol_max_output_tok_s ? `<span class="meta-chip">SOL ${escapeHtml(roof.sol_max_output_tok_s)} ${escapeHtml(run.metric_unit || "")}</span>` : ""}
+          ${proto.agent_mode ? `<span class="meta-chip">${zh ? "搜索模式" : "Mode"}: ${escapeHtml(proto.agent_mode)}</span>` : ""}
+          ${hot.map((h) => `<span class="meta-chip">${escapeHtml(h.kernel || "")} · ${escapeHtml(h.share_pct ?? "—")}%</span>`).join("")}
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(270px,1fr));gap:12px;">
+          <div>
+            <div style="font-size:0.82rem;font-weight:700;margin-bottom:6px;">${zh ? "📋 诊断报告" : "📋 Diagnosis Report"}</div>
+            <div style="max-height:260px;overflow-y:auto;">${diagHtml}</div>
+          </div>
+          <div>
+            <div style="font-size:0.82rem;font-weight:700;margin-bottom:6px;">${zh ? "🧭 分析计划（各角色最新）" : "🧭 Analysis Plan (latest per role)"}</div>
+            ${directiveHtml ? `<div style="margin-bottom:8px;">${directiveHtml}</div>` : ""}
+            <div style="max-height:260px;overflow-y:auto;">${planHtml}</div>
+          </div>
+        </div>
+        <details style="margin-top:10px;">
+          <summary style="cursor:pointer;font-size:0.8rem;font-weight:700;">🗒️ ${zh ? "持久化任务笔记（已确认事实 / 已证伪假设 / 待验证线索）" : "Persistent Task Notes (facts / falsified / open clues)"}</summary>
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-top:8px;">
+            <div><div style="font-size:0.78rem;font-weight:700;color:#10b981;">${zh ? "已确认事实" : "Confirmed Facts"}</div>${noteList(facts, zh ? "暂无" : "None")}</div>
+            <div><div style="font-size:0.78rem;font-weight:700;color:#ef4444;">${zh ? "已证伪假设" : "Falsified Hypotheses"}</div>${noteList(falsified.map((x) => `[R${x.round ?? "?"}] ${x.hypothesis || ""}${x.reason ? " — " + x.reason : ""}`), zh ? "暂无" : "None")}</div>
+            <div><div style="font-size:0.78rem;font-weight:700;color:#f59e0b;">${zh ? "待验证线索" : "Open Clues"}</div>${noteList(clues, zh ? "暂无" : "None")}</div>
+          </div>
+        </details>
+      </div>`;
+  }
+
   function renderObservatoryMain(run) {
     const box = document.getElementById("observatory-main");
     if (!box || !run) return;
@@ -455,6 +547,8 @@
         </div>
       </div>
       ` : ""}
+
+      ${renderDiagnosisPlan(run)}
 
       <div style="margin-bottom:10px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;">
         <span style="font-size:0.77rem;font-weight:700;color:var(--text-muted);">${zh ? "协同专家流：" : "Active Specialist Streams:"}</span>

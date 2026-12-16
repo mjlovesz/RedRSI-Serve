@@ -1,4 +1,4 @@
-"""Real-Time Bilingual (EN Default + Instant ZH Toggle) Web Observatory for RedRSI-Serve (`web_dashboard.py`).
+"""ott6-modified: Real-Time Bilingual (EN Default + Instant ZH Toggle) Web Observatory for RedRSI-Serve (`web_dashboard.py`).
 
 Provides a zero-dependency HTTP + JSON + Interactive HTML5 dashboard displaying:
 - Live Single-Node & Multi-Cluster Optimization Status
@@ -25,6 +25,9 @@ import threading
 import time
 import urllib.parse
 from typing import Any, Dict, List, Optional
+
+# ott6: 新增导入：读取并裁剪运行目录中的分析报告/诊断计划/任务笔记供 Web UI 展示。
+from redrsi_serve.analysis_artifacts import compact_analysis_for_ui, load_analysis_artifacts
 
 
 REPORT_BENCHMARKS: List[Dict[str, Any]] = [
@@ -80,7 +83,7 @@ if not os.path.isdir(rdir):
     cands = sorted(glob.glob("./runs/*"), key=os.path.getmtime, reverse=True)
     rdir = cands[0] if cands else rdir
 
-out = {"run_dir": rdir, "fetched_ts": time.time(), "board": None, "evolution": None, "hw": {}, "log_tail": []}
+out = {"run_dir": rdir, "fetched_ts": time.time(), "board": None, "evolution": None, "hw": {}, "log_tail": [], "analysis_artifacts": {}}
 bp = os.path.join(rdir, "shared_board.json")
 if os.path.isfile(bp):
     try:
@@ -94,6 +97,86 @@ if os.path.isfile(ep):
         out["evolution"] = json.load(open(ep, encoding="utf-8"))
     except Exception:
         pass
+
+# ott6: 远程读取分析报告/诊断计划/任务笔记与旧版轮次目录产物
+arts = {}
+for _k, _fn in (
+    ("analysis_report", "analysis_report.json"),
+    ("analysis_plan", "analysis_plan.json"),
+    ("task_notes", "task_notes.json"),
+    ("search_protocol", "search_protocol.json"),
+):
+    _fp = os.path.join(rdir, _fn)
+    if os.path.isfile(_fp):
+        try:
+            arts[_k] = json.load(open(_fp, encoding="utf-8"))
+        except Exception:
+            pass
+legacy_plans = []
+legacy_diag = []
+_nw = os.path.join(rdir, "nested_workflows")
+if os.path.isdir(_nw):
+    try:
+        for _ad in sorted(os.listdir(_nw)):
+            _adp = os.path.join(_nw, _ad)
+            if not os.path.isdir(_adp):
+                continue
+            _role = _ad[6:] if _ad.startswith("agent_") else _ad
+            for _rn in sorted(os.listdir(_adp))[-40:]:
+                _rrp = os.path.join(_adp, _rn)
+                if not os.path.isdir(_rrp):
+                    continue
+                try:
+                    _rnum = int(_rn.split("_")[-1])
+                except Exception:
+                    _rnum = 0
+                _ap = os.path.join(_rrp, "analyze_output.json")
+                if os.path.isfile(_ap):
+                    try:
+                        _d = json.load(open(_ap, encoding="utf-8"))
+                        if isinstance(_d, dict):
+                            _sum = str(_d.get("summary") or _d.get("hypothesis") or _d.get("mechanism") or "")[:600]
+                            _sc = str(_d.get("target_scope") or "")[:220]
+                            if _sum or _sc:
+                                legacy_plans.append({
+                                    "ts": os.path.getmtime(_ap), "source": "analyze", "agent_id": _ad,
+                                    "role": _role, "round": _rnum, "summary": _sum, "target_scope": _sc,
+                                    "inspect_targets": _d.get("inspect_targets") if isinstance(_d.get("inspect_targets"), list) else [],
+                                    "fleet_actions": _d.get("fleet_actions") if isinstance(_d.get("fleet_actions"), list) else [],
+                                    "eval_mode": _d.get("eval_mode") or "", "execution_path": _d.get("execution_path") or _d.get("mode") or "",
+                                })
+                    except Exception:
+                        pass
+                _ip = os.path.join(_rrp, "investigate", "investigation_report.json")
+                if os.path.isfile(_ip):
+                    try:
+                        _d = json.load(open(_ip, encoding="utf-8"))
+                        _dec = _d.get("decision") if isinstance(_d.get("decision"), dict) else {}
+                        _sum = str(_dec.get("summary") or _dec.get("reason") or _dec.get("hypothesis") or "")[:600]
+                        if _sum:
+                            legacy_diag.append({
+                                "ts": os.path.getmtime(_ip), "source": "investigation", "kind": "investigation_report",
+                                "agent_id": _ad, "role": _role, "round": _rnum,
+                                "status": str(_d.get("status") or _dec.get("action") or "")[:80],
+                                "stop_reason": _d.get("stop_reason") or "", "steps_used": _d.get("steps_used"),
+                                "diagnosis": _sum, "next_round_directive": _sum,
+                                "inspect_targets": _dec.get("inspect_targets") if isinstance(_dec.get("inspect_targets"), list) else [],
+                                "open_clues": _dec.get("open_clues") if isinstance(_dec.get("open_clues"), list) else [],
+                                "evidence": {"action": _dec.get("action") or _d.get("status") or "", "stop_reason": _d.get("stop_reason") or "", "steps_used": _d.get("steps_used")},
+                            })
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+arts["legacy_plans"] = legacy_plans[-120:]
+arts["legacy_diagnoses"] = legacy_diag[-120:]
+_br = os.path.join(rdir, "bootstrap", "result.json")
+if os.path.isfile(_br):
+    try:
+        arts["bootstrap_result"] = json.load(open(_br, encoding="utf-8"))
+    except Exception:
+        pass
+out["analysis_artifacts"] = arts
 
 dl = os.path.join(rdir, "daemon.log")
 if os.path.isfile(dl):
@@ -139,6 +222,137 @@ def _clean_ssh_env() -> Dict[str, str]:
     for k in ("http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
         env.pop(k, None)
     return env
+
+
+def _merge_unique_env(seq: List[Dict[str, Any]], keys: tuple) -> List[Dict[str, Any]]:
+    # ott6: 合并 legacy 扫描结果并按关键字段去重，避免分析报告/计划重复展示。
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for item in seq:
+        if not isinstance(item, dict):
+            continue
+        sig = tuple(str(item.get(k, ""))[:240] for k in keys)
+        if sig in seen:
+            continue
+        seen.add(sig)
+        out.append(item)
+    return out
+
+
+def _normalize_analysis_payload(raw: Dict[str, Any], board: Dict[str, Any]) -> Dict[str, Any]:
+    # ott6: 将远程/本地与旧版目录产物统一裁剪为 Web Observatory 展示所需的分析报告/诊断计划载荷。
+    arts = raw.get("analysis_artifacts") if isinstance(raw.get("analysis_artifacts"), dict) else {}
+    if "diagnoses" in arts and "plans" in arts and "analysis_report" not in arts and "analysis_plan" not in arts:
+        # Local collector already produced the compact UI payload via load_analysis_artifacts.
+        compact = dict(arts)
+        compact.setdefault("baseline", {})
+        compact.setdefault("task_notes", {})
+        return compact
+
+    report = dict(arts.get("analysis_report") or {}) if isinstance(arts.get("analysis_report"), dict) else {}
+    plan = dict(arts.get("analysis_plan") or {}) if isinstance(arts.get("analysis_plan"), dict) else {}
+    report["diagnoses"] = _merge_unique_env(
+        list(report.get("diagnoses") or []) + list(arts.get("legacy_diagnoses") or []),
+        ("source", "kind", "agent_id", "round", "diagnosis"),
+    )
+    plan["plans"] = _merge_unique_env(
+        list(plan.get("plans") or []) + list(arts.get("legacy_plans") or []),
+        ("source", "agent_id", "round", "summary", "target_scope"),
+    )
+    # Legacy stagnation doctor local files (if run-level artifacts predate this feature)
+    nw_dir = pathlib.Path(str(raw.get("run_dir") or "")) / "nested_workflows"
+    if nw_dir.is_dir():
+        legacy_doc: List[Dict[str, Any]] = []
+        for d_fp in sorted(nw_dir.glob("*/*/stagnation_doctor/diagnosis_plan.json"))[-30:]:
+            try:
+                dp = json.loads(d_fp.read_text(encoding="utf-8"))
+                if isinstance(dp, dict):
+                    helper = d_fp.parents[2].name
+                    role = helper[6:] if helper.startswith("agent_") else helper
+                    legacy_doc.append({
+                        "ts": d_fp.stat().st_mtime,
+                        "agent_id": helper,
+                        "role": role,
+                        "round": dp.get("round"),
+                        "diagnosis": dp.get("diagnosis", ""),
+                        "root_cause_category": dp.get("root_cause_category", ""),
+                        "next_round_directive": dp.get("next_round_directive", ""),
+                        "inspect_targets": dp.get("inspect_targets") or [],
+                        "ban_launch_keys": dp.get("ban_launch_keys") or [],
+                        "force_subtrack": dp.get("force_subtrack", ""),
+                        "recalibrate_accepted_baseline": bool(dp.get("recalibrate_accepted_baseline")),
+                    })
+            except Exception:
+                continue
+        plan["doctor_directives"] = _merge_unique_env(
+            list(plan.get("doctor_directives") or []) + legacy_doc,
+            ("agent_id", "round", "diagnosis"),
+        )
+
+    artifacts = {
+        "report": report,
+        "plan": plan,
+        "task_notes": arts.get("task_notes") if isinstance(arts.get("task_notes"), dict) else report.get("task_notes") or {},
+        "search_protocol": arts.get("search_protocol") if isinstance(arts.get("search_protocol"), dict) else plan.get("search_protocol") or {},
+        "bootstrap": arts.get("bootstrap_result") if isinstance(arts.get("bootstrap_result"), dict) else (
+            raw.get("bootstrap") if isinstance(raw.get("bootstrap"), dict) else {}
+        ),
+        "files": {},
+    }
+    compact = compact_analysis_for_ui(artifacts)
+
+    # Fallback: board-embedded compact analysis (demo) or synthesize baseline diagnosis from board.
+    if not compact.get("diagnoses") and not compact.get("plans"):
+        embedded = board.get("analysis") if isinstance(board.get("analysis"), dict) else None
+        if embedded:
+            return embedded
+    if not compact.get("baseline") or not compact.get("model_name"):
+        base = compact.get("baseline") if isinstance(compact.get("baseline"), dict) else {}
+        profiler = board.get("profiler_report") if isinstance(board.get("profiler_report"), dict) else {}
+        wf = board.get("stage_waterfall") or profiler.get("stage_waterfall") or {}
+        compact["model_name"] = compact.get("model_name") or str(board.get("model_name") or "")
+        compact["topology_summary"] = compact.get("topology_summary") or str(board.get("topology_summary") or "")
+        compact["status"] = compact.get("status") or str(board.get("status") or "")
+        compact["baseline"] = {
+            **base,
+            "baseline_tok_s": base.get("baseline_tok_s") or float(board.get("baseline_tok_s") or 0.0),
+            "baseline_ms": base.get("baseline_ms") or float(board.get("baseline_ms") or 0.0),
+            "current_best_tok_s": base.get("current_best_tok_s") or float(board.get("current_best_tok_s") or 0.0),
+            "roofline": base.get("roofline") or board.get("roofline") or {},
+            "stage_waterfall": base.get("stage_waterfall") or wf,
+            "primary_bottleneck_stage": base.get("primary_bottleneck_stage") or (wf or {}).get("primary_bottleneck_stage") or "",
+            "accelerator_profile": base.get("accelerator_profile") or {
+                k: (board.get("accelerator_profile") or {}).get(k)
+                for k in ("vendor", "count", "name", "mem_gb", "arch")
+                if (board.get("accelerator_profile") or {}).get(k) is not None
+            },
+            "current_launch": base.get("current_launch") or board.get("current_launch") or {},
+            "workload": base.get("workload") or profiler.get("full_workload_observation") or {},
+        }
+        if not compact.get("hotspots"):
+            compact["hotspots"] = [
+                {"kernel": str(h.get("kernel") or ""), "share_pct": h.get("share_pct"), "self_ms": h.get("self_ms")}
+                for h in (board.get("hotspots") or [])[:8] if isinstance(h, dict)
+            ]
+        if not compact.get("objective"):
+            compact["objective"] = {
+                "goal": "Maximize verified lossless end-to-end serving throughput",
+                "baseline_tok_s": compact["baseline"].get("baseline_tok_s"),
+                "current_best_tok_s": compact["baseline"].get("current_best_tok_s"),
+                "sol_max_output_tok_s": (compact["baseline"].get("roofline") or {}).get("sol_max_output_tok_s"),
+                "primary_bottleneck_stage": compact["baseline"].get("primary_bottleneck_stage"),
+                "model_name": compact.get("model_name"),
+            }
+    compact.setdefault("task_notes", {"confirmed_facts": [], "falsified_hypotheses": [], "open_clues": [], "round_journal": []})
+    compact.setdefault("diagnoses", [])
+    compact.setdefault("plans", [])
+    compact.setdefault("doctor_directives", [])
+    compact.setdefault("latest_by_agent", {})
+    compact.setdefault("next_targets", [])
+    compact.setdefault("search_protocol", {})
+    compact.setdefault("objective", {})
+    compact.setdefault("hotspots", [])
+    return compact
 
 
 def _normalize_cluster_payload(meta: Dict[str, Any], raw: Dict[str, Any]) -> Dict[str, Any]:
@@ -288,6 +502,20 @@ def _normalize_cluster_payload(meta: Dict[str, Any], raw: Dict[str, Any]) -> Dic
     hot_evals.sort()
     median_hot_s = round(hot_evals[len(hot_evals) // 2], 2) if hot_evals else None
 
+    # ott6: 归一化分析报告/诊断计划，并附加到每个智能体的最新计划字段。
+    analysis_payload = _normalize_analysis_payload(raw, b)
+    latest_by_agent = analysis_payload.get("latest_by_agent") if isinstance(analysis_payload.get("latest_by_agent"), dict) else {}
+    for ag in agents_out:
+        lp = latest_by_agent.get(ag.get("agent_id"))
+        if isinstance(lp, dict) and (lp.get("summary") or lp.get("diagnosis")):
+            ag["latest_plan"] = {
+                "round": lp.get("round"),
+                "source": lp.get("source", ""),
+                "summary": str(lp.get("summary") or lp.get("diagnosis") or "")[:220],
+                "target_scope": str(lp.get("target_scope") or "")[:160],
+                "inspect_targets": lp.get("inspect_targets") or [],
+            }
+
     return {
         "id": meta.get("id", ""),
         "label": meta.get("label", meta.get("id", "")),
@@ -351,6 +579,7 @@ def _normalize_cluster_payload(meta: Dict[str, Any], raw: Dict[str, Any]) -> Dic
             for r in rej_list[-6:]
         ],
         "llm_telemetry": (b.get("deepseek_telemetry") or b.get("llm_server_live") or {}),
+        "analysis": analysis_payload,
         "started_ts": started_ts,
         "log_tail": raw.get("log_tail") or [],
         "updated_ts": time.time(),
@@ -433,7 +662,15 @@ class ObservatoryStateCollector:
                         "ip": "local",
                         "run_dir": str(p),
                     }
-                    norm = _normalize_cluster_payload(meta, {"run_dir": str(p), "board": b, "log_tail": log_tail})
+                    # ott6: 本地采集同时读取 analysis_report/analysis_plan/task_notes 并裁剪给 UI。
+                    try:
+                        analysis_compact = compact_analysis_for_ui(load_analysis_artifacts(p))
+                    except Exception:
+                        analysis_compact = {}
+                    norm = _normalize_cluster_payload(meta, {
+                        "run_dir": str(p), "board": b, "log_tail": log_tail,
+                        "analysis_artifacts": analysis_compact,
+                    })
                     with self._lock:
                         self._clusters[p.name] = norm
                 except Exception:

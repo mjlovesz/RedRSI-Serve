@@ -1,4 +1,4 @@
-"""Pure LLM Stagnation Diagnosis & Baseline-Drift Detector (`redrsi_serve/stagnation_doctor.py`).
+"""ott6-modified: Pure LLM Stagnation Diagnosis & Baseline-Drift Detector (`redrsi_serve/stagnation_doctor.py`).
 
 Zero external platform dependencies. Invoked when an inner-loop specialist stream experiences
 consecutive no-gain or invalid rounds to pre-fetch missing verbatim source context, ban saturated
@@ -10,7 +10,10 @@ from __future__ import annotations
 import json
 import pathlib
 import statistics
+import time
 from typing import Any, Dict, List, Optional, Tuple
+
+from redrsi_serve.analysis_artifacts import render_doctor_plan_markdown
 
 
 STAGNATION_DOCTOR_SCHEMA: Dict[str, Any] = {
@@ -109,9 +112,37 @@ def run_stagnation_doctor(
         "force_subtrack": "kernel_epilogue_prologue_fusion",
         "recalibrate_accepted_baseline": drift_suspected,
     }
+    def _write_plan_files(plan_obj: Dict[str, Any]) -> None:
+        # ott6: 新增函数，将 Stagnation Doctor 诊断计划保存为 out_dir/diagnosis_plan.json 与 .md。
+        try:
+            payload = {
+                "schema_version": 1,
+                "updated_ts": time.time(),
+                "agent_id": getattr(agent, "agent_id", ""),
+                "role": getattr(agent, "role", ""),
+                "round": round_num,
+                "no_gain_streak": no_gain_streak,
+                "diagnosis": plan_obj.get("diagnosis", ""),
+                "root_cause_category": plan_obj.get("root_cause_category", ""),
+                "next_round_directive": plan_obj.get("next_round_directive", ""),
+                "inspect_targets": plan_obj.get("inspect_targets") or [],
+                "ban_launch_keys": plan_obj.get("ban_launch_keys") or [],
+                "force_subtrack": plan_obj.get("force_subtrack", ""),
+                "recalibrate_accepted_baseline": bool(plan_obj.get("recalibrate_accepted_baseline")),
+                "raw_plan": plan_obj,
+            }
+            (out_dir / "diagnosis_plan.json").write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            (out_dir / "diagnosis_plan.md").write_text(render_doctor_plan_markdown(payload), encoding="utf-8")
+        except OSError:
+            pass
+
     if agent.__class__.__name__ == "HeuristicCoarseToFineAgent":
+        _write_plan_files(default_plan)
         return default_plan, {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0}
 
+    # ott6: 调用 LLM 诊断前先落盘 prompt；诊断结果通过 _write_plan_files 持久化。
     prompt = (
         f"[RedRSI-Serve Stagnation Doctor @ Round {round_num} ({no_gain_streak} consecutive non-improving trials)]\n"
         "Analyze the recent failed/reverted trials and live profiler hotspots, and output a JSON recovery prescription:\n\n"
@@ -136,6 +167,8 @@ def run_stagnation_doctor(
         reply.setdefault("next_round_directive", default_plan["next_round_directive"])
         reply.setdefault("inspect_targets", default_plan["inspect_targets"])
         reply.setdefault("ban_launch_keys", [])
+        _write_plan_files(reply)
         return reply, usage
     except Exception:
+        _write_plan_files(default_plan)
         return default_plan, {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0}

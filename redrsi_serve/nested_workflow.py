@@ -1,4 +1,4 @@
-"""Parallel Nested 6-Step RedRSI-Serve Workflow Runner (`nested_workflow.py`).
+"""ott6-modified: Parallel Nested 6-Step RedRSI-Serve Workflow Runner (`nested_workflow.py`).
 
 Shared policy/diagnostic helpers and `ThreadSafeTaskNotes` live in
 `redrsi_serve.orchestration.workflow_helpers` and are re-exported here for
@@ -17,6 +17,13 @@ import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+# ott6: 新增导入：在 6 步工作流各阶段持久化分析计划/调查诊断/stagnation 诊断/轮次结果。
+from redrsi_serve.analysis_artifacts import (
+    record_analysis_plan,
+    record_investigation_report,
+    record_round_outcome,
+    record_stagnation_diagnosis,
+)
 from redrsi_serve.ast_digest import build_target_digest
 from redrsi_serve.board import (
     FROZEN_CORE_PATTERNS,
@@ -470,6 +477,19 @@ class ParallelNestedWorkflowRunner:
                         for x in raw_it
                         if isinstance(x, dict) and x.get("file")
                     ][:3]
+                # ott6: Stagnation Doctor 产出诊断后同步保存到运行级 analysis_report/analysis_plan。
+                try:
+                    record_stagnation_diagnosis(
+                        self.board.run_dir,
+                        agent_id=self.agent_id,
+                        role=self.role,
+                        round_num=self.round_num,
+                        plan=doc_plan,
+                        no_gain_streak=self.consecutive_gpu_non_adopt,
+                        out_dir=r_dir / "stagnation_doctor",
+                    )
+                except Exception:
+                    pass
                 self.consecutive_gpu_non_adopt = 0
 
             if stop_ev.is_set():
@@ -640,6 +660,17 @@ class ParallelNestedWorkflowRunner:
                 budget=inv_budget,
                 out_dir=r_dir / "investigate",
             )
+            # ott6: 保存 Bounded ReAct Investigator 的调查报告与诊断证据。
+            try:
+                record_investigation_report(
+                    self.board.run_dir,
+                    agent_id=self.agent_id,
+                    role=self.role,
+                    round_num=self.round_num,
+                    report=inv_report,
+                )
+            except Exception:
+                pass
             if stop_ev.is_set():
                 return
 
@@ -675,6 +706,14 @@ class ParallelNestedWorkflowRunner:
                 dt_i, tps_i = 0.0, last_llm_tps[0]
                 (r_dir / "analyze_output.json").write_text(json.dumps(analyze_out, ensure_ascii=False, indent=2), encoding="utf-8")
                 (r_dir / "implement_output.json").write_text(json.dumps(imp_out, ensure_ascii=False, indent=2), encoding="utf-8")
+                # ott6: 保存标准/启动参数路径的 Analyze 分析计划。
+                try:
+                    record_analysis_plan(
+                        self.board.run_dir, agent_id=self.agent_id, role=self.role,
+                        round_num=self.round_num, plan=analyze_out, source="analyze",
+                    )
+                except Exception:
+                    pass
             elif bool(wf_cfg.get("fuse_analyze_implement")):
                 # Self-Evolved Turbo Fused Analyze+Implement: single-pass synthesis from resolved AST windows & Profiler
                 self.board.update_agent_status(
@@ -739,11 +778,22 @@ class ParallelNestedWorkflowRunner:
                     reasoning_effort="medium",
                 )
                 last_llm_tps[0], last_think_s[0] = tps_i, dt_i
+                fused_plan = {"mode": "turbo_fused", "summary": imp_out.get("summary"), "target_scope": imp_out.get("target_scope"),
+                              "inspect_targets": imp_out.get("inspect_targets") or dec_obj.get("inspect_targets") or [],
+                              "eval_mode": imp_out.get("eval_mode") or ""}
                 (r_dir / "analyze_output.json").write_text(
-                    json.dumps({"mode": "turbo_fused", "summary": imp_out.get("summary"), "target_scope": imp_out.get("target_scope")}, ensure_ascii=False, indent=2),
+                    json.dumps(fused_plan, ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
                 (r_dir / "implement_output.json").write_text(json.dumps(imp_out, ensure_ascii=False, indent=2), encoding="utf-8")
+                # ott6: 保存 Turbo Fused Analyze+Implement 融合路径的分析计划。
+                try:
+                    record_analysis_plan(
+                        self.board.run_dir, agent_id=self.agent_id, role=self.role,
+                        round_num=self.round_num, plan=fused_plan, source="analyze_fused",
+                    )
+                except Exception:
+                    pass
             else:
                 # Standard Split Step 2B Analyze -> Step 3 Implement
                 self.board.update_agent_status(
@@ -778,6 +828,14 @@ class ParallelNestedWorkflowRunner:
                 )
                 last_llm_tps[0], last_think_s[0] = tps_a, dt_a
                 (r_dir / "analyze_output.json").write_text(json.dumps(analyze_out, ensure_ascii=False, indent=2), encoding="utf-8")
+                # ott6: 保存标准 Split Analyze 阶段产出的分析计划。
+                try:
+                    record_analysis_plan(
+                        self.board.run_dir, agent_id=self.agent_id, role=self.role,
+                        round_num=self.round_num, plan=analyze_out, source="analyze",
+                    )
+                except Exception:
+                    pass
 
                 if stop_ev.is_set():
                     return
@@ -982,6 +1040,16 @@ class ParallelNestedWorkflowRunner:
                     hypothesis=f"[{self.role}] `{rec.target_scope}`: {rec.hypothesis}",
                     result_summary=f"{rec.after_tok_s} tok/s ({rec.speedup_pct:+.2f}%, mode={rec.apply_mode}, commit={rec.git_commit})",
                 )
+                # ott6: 将采纳结果写入分析报告时间线并刷新任务笔记。
+                try:
+                    record_round_outcome(
+                        self.board.run_dir, round_num=rec.seq_id, outcome_class="CANDIDATE_ADOPTED",
+                        hypothesis=f"[{self.role}] `{rec.target_scope}`: {rec.hypothesis}",
+                        result_summary=f"{rec.after_tok_s} tok/s ({rec.speedup_pct:+.2f}%, mode={rec.apply_mode}, commit={rec.git_commit})",
+                        agent_id=self.agent_id, role=self.role,
+                    )
+                except Exception:
+                    pass
                 if self.skills_kb is not None:
                     self.skills_kb.record_accepted_experience(
                         role=self.role,
@@ -1012,6 +1080,16 @@ class ParallelNestedWorkflowRunner:
                         hypothesis=f"[{self.role}] `{rec.target_scope}`: {rec.hypothesis}",
                         result_summary=f"{rec.reject_reason[:180]} | call_counts={(rec.eval_telemetry or {}).get('rebound_call_counts')}",
                     )
+                    # ott6: 将回滚/拒绝结果写入分析报告时间线并刷新任务笔记。
+                    try:
+                        record_round_outcome(
+                            self.board.run_dir, round_num=rec.seq_id, outcome_class="CANDIDATE_REJECTED",
+                            hypothesis=f"[{self.role}] `{rec.target_scope}`: {rec.hypothesis}",
+                            result_summary=f"{rec.reject_reason[:180]} | call_counts={(rec.eval_telemetry or {}).get('rebound_call_counts')}",
+                            agent_id=self.agent_id, role=self.role,
+                        )
+                    except Exception:
+                        pass
                     if self.skills_kb is not None:
                         self.skills_kb.record_negative_experience(
                             role=self.role,

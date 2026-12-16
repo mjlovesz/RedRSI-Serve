@@ -1,4 +1,4 @@
-"""Zero-GPU Interactive Demo Generator for RedRSI-Serve (`redrsi_serve/demo.py`).
+"""ott6-modified: Zero-GPU Interactive Demo Generator for RedRSI-Serve (`redrsi_serve/demo.py`).
 
 Generates a realistic multi-agent run state in `./runs/demo-8xH800-sglang` (and links `./runs/latest`)
 so users can immediately preview both the Bilingual Terminal TUI (`EN` / `中文`) and Web Observatory
@@ -11,6 +11,17 @@ import json
 import pathlib
 import time
 from typing import Any, Dict
+
+# ott6: 新增导入：生成演示用分析报告/诊断计划/任务笔记并嵌入 UI 载荷。
+from redrsi_serve.analysis_artifacts import (
+    compact_analysis_for_ui,
+    ensure_baseline_report,
+    load_analysis_artifacts,
+    record_analysis_plan,
+    record_investigation_report,
+    record_round_outcome,
+    record_stagnation_diagnosis,
+)
 
 
 def create_demo_run(runs_root: pathlib.Path) -> pathlib.Path:
@@ -157,6 +168,113 @@ def create_demo_run(runs_root: pathlib.Path) -> pathlib.Path:
         ]) + "\n",
         encoding="utf-8",
     )
+
+    # --- ott6: 持久化演示用 analysis_report / analysis_plan / task_notes，并嵌入 compact analysis 供 TUI/Web 展示 ---
+    (run_dir / "task_notes.json").write_text(json.dumps({
+        "confirmed_facts": [
+            "Prefill attention and MTP speculative verification dominate the 8x H800 critical path.",
+            "TP8 -> TP4xDP2 data-parallel attention removed cross-rank KV fragmentation.",
+            "CUDA Graph recapture completes in ~4s per Tier-2 batch-bucket update.",
+        ],
+        "falsified_hypotheses": [
+            {"round": 29, "hypothesis": "Edit attention kernel outside editable engine surface",
+             "reason": "Pre-GPU zero-trust ACL rejected modification in 10ms."},
+            {"round": 31, "hypothesis": "3-step speculative verify with eager mask update",
+             "reason": "E2E lossless gate failed: mean delta_p=0.0182 > 0.0025 calibrated floor."},
+            {"round": 35, "hypothesis": "NVLS symmetric all-reduce threshold patch",
+             "reason": "Throughput regressed -0.93% vs frontier; rolled back transactionally."},
+        ],
+        "open_clues": [
+            "Check whether DP prefix-affinity admission can also balance long-prefill queues.",
+            "Inspect residual AllReduce share under DP2 topology for overlap opportunities.",
+        ],
+        "round_journal": [
+            {"round": 4, "outcome_class": "CANDIDATE_ADOPTED", "hypothesis": "TP8 -> TP4xDP2", "result": "2021.5 tok/s (+89.00%)"},
+            {"round": 31, "outcome_class": "CANDIDATE_REJECTED", "hypothesis": "eager mask update", "result": "Δp=0.0182 fidelity reject"},
+            {"round": 34, "outcome_class": "CANDIDATE_ADOPTED", "hypothesis": "prefix-aware DP routing", "result": "5059.3 tok/s (+1.29%)"},
+        ],
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    (run_dir / "TASK_NOTES.md").write_text(
+        "# RedRSI-Serve Persistent Task Notes\n\n"
+        "## 1. Confirmed Runtime & Code Facts\n"
+        "- Prefill attention and MTP speculative verification dominate the 8x H800 critical path.\n"
+        "- TP8 -> TP4xDP2 data-parallel attention removed cross-rank KV fragmentation.\n\n"
+        "## 2. Falsified Hypotheses\n"
+        "- [R31] 3-step speculative verify with eager mask update — fidelity gate Δp=0.0182 > 0.0025.\n\n"
+        "## 3. Active Open Clues to Verify\n"
+        "- [ ] Check whether DP prefix-affinity admission can also balance long-prefill queues.\n",
+        encoding="utf-8",
+    )
+    (run_dir / "search_protocol.json").write_text(json.dumps({
+        "search_started_ts": t0,
+        "agent_mode": "parallel",
+        "engine_internal_only": False,
+        "search_budget_minutes": 120,
+        "baseline_commit": "a10f4c2",
+        "reference_pack_sha256": "demo-golden-reference-sha256",
+        "quality_scope": "fixed-input numerical screening, not end-task qualification",
+        "workload": {"metric": "output_tok_s", "requests": 48, "concurrency": 48, "input_tokens": 3840, "output_tokens": 512},
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    ensure_baseline_report(run_dir)
+    record_investigation_report(
+        run_dir, agent_id="agent_coordinator", role="global_coordinator", round_num=12,
+        report={
+            "status": "propose_candidate", "stop_reason": "completed", "steps_used": 3, "wall_sec": 12.4,
+            "decision": {
+                "action": "propose_candidate",
+                "summary": "DP2xTP4 topology reduces KV fragmentation and unlocks larger chunked prefill windows",
+                "inspect_targets": [{"file": "srt/managers/scheduler.py", "symbol": "Scheduler"}],
+                "open_clues": ["Check DP prefix-affinity routing for long-prefill skew"],
+            },
+            "steps_trace": [
+                {"step": 1, "action": "tool", "tool": "inspect_runtime_state", "ok": True, "novel_info": True},
+                {"step": 2, "action": "tool", "tool": "read_file_range", "ok": True, "novel_info": True},
+                {"step": 3, "action": "propose_candidate", "summary": "DP2xTP4 topology plan"},
+            ],
+        },
+    )
+    for aid, role, rnd, summary, scope in [
+        ("agent_coordinator", "global_coordinator", 12, "Evaluate DP2xTP4 KV headroom & chunked prefill synergy", "launch::dp_size,tp_size"),
+        ("agent_kernel_attn", "kernel_attn", 18, "Fuse speculative verify mask into Tier-2 CUDA Graph recapture", "srt/layers/attention/flashinfer_backend.py::verify_mask"),
+        ("agent_spec_graph", "spec_graph", 17, "Expand CUDA Graph batch buckets [1..64] for multi-step draft verify", "cuda_graph_runner.py::capture_buckets"),
+        ("agent_schedule", "schedule", 12, "Tune chunked prefill token budget to 16384 under prefix-affinity admission", "scheduler::chunked_prefill_16384_token_budget"),
+        ("agent_comm_compile", "comm_compile", 10, "Probe NVLS symmetric all-reduce threshold after DP2 rebalance", "custom_all_reduce.py::nvls_threshold"),
+    ]:
+        record_analysis_plan(
+            run_dir, agent_id=aid, role=role, round_num=rnd,
+            plan={
+                "summary": summary, "target_scope": scope,
+                "inspect_targets": [{"file": scope.split("::")[0], "symbol": scope.split("::")[-1] if "::" in scope else ""}],
+                "eval_mode": "hot_graph" if role in ("kernel_attn", "spec_graph") else "hot_sched",
+            },
+        )
+    record_stagnation_diagnosis(
+        run_dir, agent_id="agent_comm_compile", role="comm_compile", round_num=10, no_gain_streak=4,
+        plan={
+            "diagnosis": "4 consecutive non-improving all-reduce trials; frontier saturated at 5059 tok/s with DP2 prefix routing.",
+            "root_cause_category": "param_saturated",
+            "next_round_directive": "Stop retrying symmetric all-reduce thresholds; inspect residual AllReduce overlap inside DP2 attention scheduling instead.",
+            "inspect_targets": [{"file": "srt/layers/communicator.py", "symbol": "all_reduce_overlap"}],
+            "ban_launch_keys": ["all_reduce_threshold"],
+            "force_subtrack": "comm_and_symmmem_fastpath",
+        },
+    )
+    record_round_outcome(
+        run_dir, round_num=34, outcome_class="CANDIDATE_ADOPTED",
+        hypothesis="[global_coordinator] `scheduler::dp_prefix_affinity_admission`: Enable prefix-aware DP worker routing",
+        result_summary="5059.3 tok/s (+1.29%, mode=hot_sched, commit=e94d81b)",
+        agent_id="agent_coordinator", role="global_coordinator",
+    )
+    record_round_outcome(
+        run_dir, round_num=35, outcome_class="CANDIDATE_REJECTED",
+        hypothesis="[comm_compile] `custom_all_reduce.py::nvls_threshold`: NVLS symmetric all-reduce threshold patch",
+        result_summary="Throughput 5012.4 tok/s (-0.93% vs 5059.3 frontier) -> transactional symbol revert",
+        agent_id="agent_comm_compile", role="comm_compile",
+    )
+    compact_analysis = compact_analysis_for_ui(load_analysis_artifacts(run_dir))
+    board_payload["analysis"] = compact_analysis
+    (run_dir / "shared_board.json").write_text(json.dumps(board_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     latest = runs_root / "latest"
     try:

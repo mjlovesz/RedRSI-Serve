@@ -1,4 +1,4 @@
-"""Unified Terminal-Only Entrypoint (`run.py`) for RedRSI-Serve Multi-Agent Infra-RSI System.
+"""ott6-modified: Unified Terminal-Only Entrypoint (`run.py`) for RedRSI-Serve Multi-Agent Infra-RSI System.
 
 Zero external pip dependencies:
 - `./redrsi-serve start --model ... [--decode-host ...]` starts the detached daemon & attaches the Terminal Kanban TUI (or runs headless with `--daemon`).
@@ -20,6 +20,7 @@ import sys
 import time
 from typing import Any, Dict, List, Optional
 
+from redrsi_serve.analysis_artifacts import ensure_baseline_report  # ott6: 基线锁定后生成分析报告
 from redrsi_serve.board import SharedOptimizationBoard
 from redrsi_serve.bootstrap import initialize_with_recovery
 from redrsi_serve.engine import ResidentSGLangEngine, _resolve_serving_python
@@ -233,6 +234,15 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
             getattr(engine, "resident_buffer_rows", {}),
             engine.accepted_runtime_capabilities,
         )
+        # ott6: 基线锁定完成后立即持久化初始诊断报告（瓶颈瀑布流/热点/Roofline）。
+        try:
+            ensure_baseline_report(
+                run_dir,
+                board_snapshot=board.full_dict(),
+                init_info=init_info if "init_info" in locals() else None,
+            )
+        except Exception:
+            pass
         if getattr(args, "bootstrap_only", False):
             print(f"[RedRSI-Serve] Bootstrap-only mode finished cleanly -> {run_dir / 'reference_pack.json'}", flush=True)
             return 0

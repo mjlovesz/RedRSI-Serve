@@ -1,4 +1,4 @@
-"""Zero-Dependency Bilingual (EN Default + Instant ZH Toggle) Terminal ANSI Kanban TUI (`redrsi_serve/gui.py`).
+"""ott6-modified: Zero-Dependency Bilingual (EN Default + Instant ZH Toggle) Terminal ANSI Kanban TUI (`redrsi_serve/gui.py`).
 
 Pure terminal visualization (`./redrsi-serve tui` / `./redrsi-serve gui [--lang en|zh] [--once]`):
 - Zero external pip dependencies; pure Python ANSI terminal dashboard.
@@ -16,6 +16,9 @@ import select
 import sys
 import time
 from typing import Any, Dict, List, Optional
+
+# ott6: 新增导入：读取运行级分析报告/诊断计划并在终端 TUI 中展示。
+from redrsi_serve.analysis_artifacts import compact_analysis_for_ui, load_analysis_artifacts
 
 
 I18N_TUI: Dict[str, Dict[str, str]] = {
@@ -57,6 +60,15 @@ I18N_TUI: Dict[str, Dict[str, str]] = {
         "accepted_hdr": "[Accepted Lossless Optimizations (E2E Fidelity Gate Passed): {n}]",
         "none_accepted": "(No candidate accepted yet — establishing lossless improvements...)",
         "rejected_hdr": "[Zero-Trust Blocked / Auto-Reverted Trials: {n} (No-Gain Streak: {s})]",
+        # ott6: 新增 TUI 分析报告/诊断计划展示标签
+        "analysis_hdr": "[Analysis Report & Diagnosis Plan]",
+        "analysis_bottleneck": "Bottleneck",
+        "analysis_latest_diag": "Latest Diagnosis",
+        "analysis_directive": "Doctor Directive",
+        "analysis_latest_plans": "Latest Plans",
+        "analysis_open_clues": "Open Clues",
+        "analysis_bootstrap": "Bootstrap",
+        "analysis_none": "(no analysis report yet)",
         "footer": "[L] Switch Language (EN/中文)  |  [Q / Ctrl+C] Detach TUI (daemon keeps running)  |  Stop: ./redrsi-serve stop",
     },
     "zh": {
@@ -97,6 +109,15 @@ I18N_TUI: Dict[str, Dict[str, str]] = {
         "accepted_hdr": "[已采纳无损优化提交 (端到端数值无损门禁通过): {n}]",
         "none_accepted": "(尚无采纳记录 — 正在并发探索第一笔无损突破...)",
         "rejected_hdr": "[零信任拦截 / 自动回滚记录: {n} (连续未晋级: {s})]",
+        # ott6: 新增 TUI 分析报告/诊断计划展示标签（中文）
+        "analysis_hdr": "[分析报告与诊断计划]",
+        "analysis_bottleneck": "主瓶颈阶段",
+        "analysis_latest_diag": "最新诊断",
+        "analysis_directive": "医生指令",
+        "analysis_latest_plans": "最新分析计划",
+        "analysis_open_clues": "待验证线索",
+        "analysis_bootstrap": "启动诊断",
+        "analysis_none": "(尚无分析报告)",
         "footer": "[L] 切换中英文 (中文/EN)  |  [Q / Ctrl+C] 退出看板 (后台优化继续运行)  |  停止任务: ./redrsi-serve stop",
     },
 }
@@ -112,6 +133,62 @@ def append_control_command(run_dir: pathlib.Path, cmd: Dict[str, Any]) -> None:
     inbox = run_dir / "control_inbox.jsonl"
     with inbox.open("a", encoding="utf-8") as f:
         f.write(json.dumps(cmd, ensure_ascii=False) + "\n")
+
+
+def render_analysis_lines(d: Dict[str, Any], t: Dict[str, str], colors: Dict[str, str], lang: str = "en") -> List[str]:
+    # ott6: 新增函数：将 analysis_report/analysis_plan 摘要渲染为终端 ANSI 行（诊断、医生指令、最新计划、待验证线索）。
+    a = d.get("analysis") if isinstance(d.get("analysis"), dict) else None
+    if not a:
+        return []
+    C_RESET, C_BOLD, C_CYAN, C_GREEN, C_YELLOW = colors["reset"], colors["bold"], colors["cyan"], colors["green"], colors["yellow"]
+    out: List[str] = []
+    base = a.get("baseline") if isinstance(a.get("baseline"), dict) else {}
+    wf = base.get("stage_waterfall") or {}
+    roof = base.get("roofline") or {}
+    obj = a.get("objective") or {}
+    diag = a.get("diagnoses") or []
+    plans = list((a.get("latest_by_agent") or {}).values()) or list(a.get("plans") or [])[-5:]
+    directives = a.get("doctor_directives") or []
+    notes = a.get("task_notes") or {}
+    out.append(f"{C_CYAN}--------------------------------------------------------------------------------------------------{C_RESET}")
+    out.append(f" {C_BOLD}{t['analysis_hdr']}{C_RESET}")
+    bottleneck = base.get("primary_bottleneck_stage") or obj.get("primary_bottleneck_stage") or "-"
+    sol_ceil = roof.get("sol_max_output_tok_s") or obj.get("sol_max_output_tok_s") or "-"
+    stage_share = ""
+    if wf.get("estimated_prefill_share_pct") is not None:
+        stage_share = f" | Prefill ~{wf.get('estimated_prefill_share_pct')}% / Decode ~{wf.get('estimated_decode_share_pct')}%"
+    boot = a.get("bootstrap") or {}
+    boot_s = f" | {t['analysis_bootstrap']}: {boot.get('status')}" if boot.get("status") else ""
+    out.append(
+        f"  {t['analysis_bottleneck']}: {C_BOLD}{bottleneck}{C_RESET}{stage_share} | "
+        f"SOL Ceiling: {sol_ceil} tok/s{boot_s}"
+    )
+    if diag:
+        d0 = diag[-1]
+        meta = ":".join(x for x in (
+            str(d0.get("source") or ""), str(d0.get("agent_id") or d0.get("role") or ""),
+            f"R{d0.get('round')}" if d0.get("round") is not None else "",
+        ) if x)
+        out.append(f"  {t['analysis_latest_diag']}: {C_CYAN}{meta}{C_RESET} {str(d0.get('diagnosis') or '')[:160]}")
+    else:
+        out.append(f"  {t['analysis_latest_diag']}: {t['analysis_none']}")
+    if directives:
+        dc = directives[-1]
+        out.append(
+            f"  {C_YELLOW}{t['analysis_directive']}{C_RESET} "
+            f"[{dc.get('agent_id') or dc.get('role')} R{dc.get('round', '?')}] "
+            f"{str(dc.get('diagnosis') or '')[:100]} -> {str(dc.get('next_round_directive') or '')[:120]}"
+        )
+    for p in plans[-4:]:
+        scope = f" [{str(p.get('target_scope') or '')[:42]}]" if p.get("target_scope") else ""
+        out.append(
+            f"  • {str(p.get('agent_id') or p.get('role') or ''):<24} R{str(p.get('round', '?')):<3} "
+            f"{str(p.get('source') or 'analyze'):<16} {str(p.get('summary') or p.get('diagnosis') or '')[:110]}{scope}"
+        )
+    clues = notes.get("open_clues") or []
+    if clues:
+        out.append(f"  {t['analysis_open_clues']}: " + " | ".join(str(c)[:90] for c in clues[-2:]))
+    return out
 
 
 def render_terminal_frame(d: Dict[str, Any], lang: str = "en") -> str:
@@ -242,6 +319,13 @@ def render_terminal_frame(d: Dict[str, Any], lang: str = "en") -> str:
             f"{col}{st:<20}{C_RESET} {spd} ({ag.get('accepts', 0)}/{ag.get('submissions', 0)}) | {tgt_disp}"
         )
 
+    # ott6: 在 TUI 中插入分析报告与诊断计划摘要（若运行产物存在）。
+    lines.extend(render_analysis_lines(
+        d, t,
+        {"reset": C_RESET, "bold": C_BOLD, "cyan": C_CYAN, "green": C_GREEN, "yellow": C_YELLOW},
+        lang=lg,
+    ))
+
     hotspots = d.get("hotspots") or []
     if hotspots:
         lines.append(f"{C_CYAN}--------------------------------------------------------------------------------------------------{C_RESET}")
@@ -326,6 +410,8 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     active_lang = normalize_lang(args.lang)
     board_fp = resolve_board_file(args.run_dir or None)
+    # ott6: 新增展示缓存：每 3 秒重读运行目录分析产物并注入 TUI 数据，避免每次刷新都扫描全部轮次目录。
+    _analysis_cache: Dict[str, Any] = {"ts": 0.0, "payload": None}
     try:
         while True:
             if board_fp.is_file():
@@ -334,6 +420,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 except json.JSONDecodeError:
                     data = None
                 if data is not None:
+                    if not isinstance(data.get("analysis"), dict):
+                        now_mono = time.monotonic()
+                        if _analysis_cache["payload"] is None or now_mono - _analysis_cache["ts"] > 3.0:
+                            try:
+                                _analysis_cache["payload"] = compact_analysis_for_ui(load_analysis_artifacts(board_fp.parent))
+                            except Exception:
+                                _analysis_cache["payload"] = {}
+                            _analysis_cache["ts"] = now_mono
+                        if _analysis_cache["payload"]:
+                            data["analysis"] = _analysis_cache["payload"]
                     frame = render_terminal_frame(data, lang=active_lang)
                     if args.once:
                         print(frame, flush=True)

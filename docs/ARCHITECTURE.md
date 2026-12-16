@@ -43,6 +43,7 @@ redrsi_serve/
     ├── vllm_entrypoint.py          # Authenticated `/orsi/control` vLLM API server wrapper
     ├── vllm_worker_extension.py    # vLLM / vLLM-Ascend `RSIWorkerExtension`
     ├── investigator.py             # Bounded ReAct code investigator & task notes
+    ├── analysis_artifacts.py       # ott6: Persistent analysis_report/analysis_plan (diagnosis report + analysis plan) for Web/TUI/site UI
     ├── bootstrap.py                # Autonomous startup failure recovery
     ├── reference_pack.py           # Immutable golden numerical reference serialization
     ├── operator_probe.py           # Graph-replay resident micro-operator diagnostic

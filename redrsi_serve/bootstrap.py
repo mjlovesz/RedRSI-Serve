@@ -14,6 +14,7 @@ import time
 import urllib.error
 
 from redrsi_serve.board import FileEdit, PatchRequest, verify_role_write_acl_and_hygiene
+from redrsi_serve.analysis_artifacts import record_bootstrap_diagnosis  # ott6: 持久化启动诊断与修复方案
 from redrsi_serve.investigator import InvestigationToolbox
 
 
@@ -235,6 +236,14 @@ def initialize_with_recovery(engine, llm, board, max_repairs=8, resume_evidence=
                 info['commit'] = engine.current_git_head()
             (root / 'result.json').write_text(json.dumps({'status': 'ready', 'attempts': attempts,
                 'baseline_commit': info['commit'], 'scope': 'bring-up plus baseline; not end-task quality certification'}, indent=2))
+            # ott6: 记录服务成功就绪与 bring-up 尝试次数。
+            try:
+                record_bootstrap_diagnosis(
+                    engine.run_dir, attempt=len(attempts), status='ready',
+                    reason=f"Reference service initialized after {len(attempts)} bring-up attempt(s); baseline commit {info['commit']}",
+                )
+            except Exception:
+                pass
             board.update_agent_status('agent_bootstrap', 'global_coordinator', 'bootstrap_complete', 'Reference service initialized; optimization team may start')
             return info
         except Exception as exc:
@@ -284,6 +293,14 @@ def initialize_with_recovery(engine, llm, board, max_repairs=8, resume_evidence=
             adir.mkdir(exist_ok=True)
             (adir / 'evidence.json').write_text(json.dumps(evidence, ensure_ascii=False, indent=2))
             attempts.append({'attempt': attempt, 'error': error})
+            # ott6: 将启动失败原因与证据写入运行级诊断报告。
+            try:
+                record_bootstrap_diagnosis(
+                    engine.run_dir, attempt=attempt, status='failure', error=error,
+                    reason='startup failure captured; investigating root cause',
+                )
+            except Exception:
+                pass
             if attempt >= max_repairs:
                 (root / 'result.json').write_text(json.dumps({'status': 'failed', 'attempts': attempts}, indent=2))
                 raise RuntimeError(f'Bring-up failed after {attempt+1} attempts; evidence retained at {root}: {error}') from exc
@@ -404,6 +421,14 @@ def initialize_with_recovery(engine, llm, board, max_repairs=8, resume_evidence=
                     continue
                 if proposal.get('action') != 'repair':
                     if proposal.get('action') in ('blocked', 'insufficient_evidence'):
+                        # ott6: 记录 bootstrap 调查结论为 blocked/insufficient_evidence 诊断。
+                        try:
+                            record_bootstrap_diagnosis(
+                                engine.run_dir, attempt=attempt, status=proposal.get('action'),
+                                proposal=proposal, reason=str(proposal.get('reason') or proposal.get('action')),
+                            )
+                        except Exception:
+                            pass
                         if _apply_safe_boot_ladder(str(proposal.get('reason') or proposal.get('action'))):
                             break
                         raise RuntimeError(f'Bootstrap requires additional evidence: {proposal.get("reason", "unspecified")}; see {adir}')
@@ -428,6 +453,14 @@ def initialize_with_recovery(engine, llm, board, max_repairs=8, resume_evidence=
                     attempts[-1]['repair'] = proposal
                     (adir / 'applied.json').write_text(json.dumps({'request': proposal,
                         'source_hashes': {k:hashlib.sha256(v.encode()).hexdigest() for k,v in sources.items()}}, indent=2))
+                    # ott6: 记录已应用的启动兼容性修复方案到分析诊断报告。
+                    try:
+                        record_bootstrap_diagnosis(
+                            engine.run_dir, attempt=attempt, status='repair_applied',
+                            proposal=proposal, launch_updates=req.launch_updates or {},
+                        )
+                    except Exception:
+                        pass
                     break
                 except Exception as validation_error:
                     rejected_repairs += 1

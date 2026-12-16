@@ -113,6 +113,35 @@
     background: var(--panel); border: 1px dashed var(--border); border-radius: 14px; padding: 32px; text-align: center; color: var(--muted);
   }
   .empty-box code { background: #090e1c; color: #5eead4; padding: 4px 10px; border-radius: 6px; font-size: 13px; }
+  /* ott6: 新增诊断报告 / 分析计划 / 任务笔记展示样式 */
+  .analysis-grid { display: grid; grid-template-columns: 1.05fr 1fr; gap: 14px; margin-bottom: 16px; }
+  @media (max-width: 980px) { .analysis-grid { grid-template-columns: 1fr; } }
+  .analysis-box { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 10px; padding: 13px 15px; min-width: 0; }
+  .analysis-box-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 9px; font-size: 13px; font-weight: 700; color: #cbd5e1; flex-wrap: wrap; }
+  .analysis-summary-row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 9px; }
+  .ana-chip { font-size: 11px; padding: 3px 8px; border-radius: 999px; background: rgba(59,130,246,0.14); border: 1px solid rgba(59,130,246,0.35); color: #bfdbfe; }
+  .ana-chip.warn { background: var(--amber-bg); border-color: rgba(245,158,11,0.4); color: #fbbf24; }
+  .ana-chip.ok { background: var(--green-bg); border-color: rgba(16,185,129,0.4); color: #6ee7b7; }
+  .ana-chip.muted { background: rgba(148,163,184,0.12); border-color: rgba(148,163,184,0.28); color: #b6c4dd; }
+  .ana-stat { font-size: 12px; color: var(--muted); margin-bottom: 7px; line-height: 1.45; }
+  .ana-stat b { color: #f1f5f9; }
+  .ana-scroll { max-height: 250px; overflow-y: auto; padding-right: 4px; }
+  .ana-item { background: #0e1629; border: 1px solid rgba(38,52,89,0.85); border-radius: 8px; padding: 9px 10px; margin-bottom: 8px; }
+  .ana-item-head { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 11.2px; color: #93c5fd; margin-bottom: 4px; }
+  .ana-item-body { font-size: 12.1px; color: #e2e8f0; line-height: 1.42; word-break: break-word; }
+  .ana-item-sub { font-size: 11.2px; color: var(--muted); margin-top: 5px; line-height: 1.4; word-break: break-word; }
+  .ana-scope { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #5eead4; margin-top: 4px; word-break: break-all; }
+  .ana-target { display: inline-block; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.8px; color: #c4b5fd; background: rgba(139,92,246,0.12); border: 1px solid rgba(139,92,246,0.3); border-radius: 5px; padding: 1px 6px; margin: 3px 4px 0 0; word-break: break-all; }
+  .ana-hotspot { display: inline-block; font-size: 10.8px; color: #fbbf24; background: rgba(245,158,11,0.1); border: 1px solid rgba(245,158,11,0.25); border-radius: 5px; padding: 2px 6px; margin: 3px 4px 0 0; }
+  .notes-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+  .note-col { background: #0e1629; border: 1px solid rgba(38,52,89,0.85); border-radius: 8px; padding: 10px 12px; min-width: 0; }
+  .note-col h4 { font-size: 12px; font-weight: 700; color: #cbd5e1; margin-bottom: 7px; }
+  .note-col ul { margin: 0; padding-left: 16px; font-size: 11.6px; color: #d3ddf1; line-height: 1.45; }
+  .note-col li { margin-bottom: 5px; word-break: break-word; }
+  .note-col.facts h4 { color: #34d399; }
+  .note-col.falsified h4 { color: #fca5a5; }
+  .note-col.clues h4 { color: #fbbf24; }
+  .ag-plan { font-size: 11px; color: #93c5fd; margin-top: 5px; padding-top: 5px; border-top: 1px dashed rgba(38,52,89,0.8); line-height: 1.35; word-break: break-word; }
 </style>
 </head>
 <body>
@@ -237,7 +266,39 @@ const T = {
     stRun: "RUNNING",
     stDone: "COMPLETED",
     stConv: "CONVERGED",
-    pollPrefix: "Poll"
+    pollPrefix: "Poll",
+    anaSection: "🔎 Diagnosis Report & Analysis Plan",
+    anaSub: "Persisted artifacts: analysis_report.json / analysis_plan.json",
+    anaReport: "📋 Diagnosis Report",
+    anaPlan: "🧭 Analysis & Diagnosis Plan",
+    anaNotes: "🗒️ Persistent Task Notes",
+    anaTimeline: "Diagnosis & Analysis Timeline",
+    anaBottleneck: "Primary bottleneck",
+    anaSOL: "SOL ceiling",
+    anaAgentMode: "Search mode",
+    anaBudget: "Budget",
+    anaDirections: "Active Doctor Directives",
+    anaPlans: "Per-Agent Analysis Plans (latest)",
+    anaTargets: "Next Inspection Targets",
+    anaFacts: "Confirmed Facts",
+    anaFalsified: "Falsified Hypotheses",
+    anaClues: "Open Clues",
+    anaBootstrap: "Bootstrap Bring-Up",
+    anaGoal: "Objective",
+    anaNone: "No diagnosis report recorded yet — baseline profile will appear after bring-up.",
+    anaNoPlans: "No analysis plan recorded yet — plans will appear as agents enter Analyze.",
+    anaNoNotes: "No persistent task notes recorded yet.",
+    anaNoTimeline: "No diagnosis events recorded yet.",
+    anaHotspots: "Top Hardware Hotspots",
+    anaStage: "Stage Waterfall",
+    anaUpdated: "Updated",
+    anaRound: "R",
+    anaDirective: "Directive",
+    anaTimelineLimit: "Showing latest 18 events",
+    anaFactsEmpty: "(none recorded)",
+    anaCluesEmpty: "(no pending clues)",
+    anaTargetsEmpty: "(none yet)",
+    anaUpdatedAt: "updated"
   },
   zh: {
     hdrTitle: "RedRSI-Serve 实时多智能体观测台",
@@ -315,7 +376,39 @@ const T = {
     stRun: "运行中",
     stDone: "预算完成",
     stConv: "搜索收敛",
-    pollPrefix: "轮询"
+    pollPrefix: "轮询",
+    anaSection: "🔎 分析报告与诊断计划",
+    anaSub: "已持久化产物: analysis_report.json / analysis_plan.json",
+    anaReport: "📋 分析诊断报告",
+    anaPlan: "🧭 分析与诊断计划",
+    anaNotes: "🗒️ 持久化任务笔记",
+    anaTimeline: "诊断与分析时间线",
+    anaBottleneck: "主瓶颈阶段",
+    anaSOL: "理论 SOL 上限",
+    anaAgentMode: "搜索模式",
+    anaBudget: "预算",
+    anaDirections: "当前 Stagnation Doctor 指令",
+    anaPlans: "各智能体最新分析计划",
+    anaTargets: "下一步排查目标",
+    anaFacts: "已确认事实",
+    anaFalsified: "已证伪假设",
+    anaClues: "待验证线索",
+    anaBootstrap: "启动恢复诊断",
+    anaGoal: "优化目标",
+    anaNone: "尚未产出诊断报告 — 基线锁定后将自动生成瓶颈诊断。",
+    anaNoPlans: "尚未产出分析计划 — 智能体进入 Analyze 阶段后自动记录。",
+    anaNoNotes: "尚未记录持久化任务笔记。",
+    anaNoTimeline: "暂无诊断事件记录。",
+    anaHotspots: "Top 硬件算子热点",
+    anaStage: "阶段瀑布流",
+    anaUpdated: "更新于",
+    anaRound: "第",
+    anaDirective: "下一轮指令",
+    anaTimelineLimit: "仅展示最近 18 条事件",
+    anaFactsEmpty: "(暂无记录)",
+    anaCluesEmpty: "(暂无待验证线索)",
+    anaTargetsEmpty: "(暂无)",
+    anaUpdatedAt: "更新于"
   }
 };
 
@@ -464,6 +557,164 @@ function renderAll(data) {
     </table>`;
 }
 
+// ott6: HTML 转义与时间格式化辅助，供安全渲染分析报告/计划内容使用
+function escHtml(v) {
+  return String(v == null ? '' : v)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+function fmtLocalTs(ts) {
+  const n = Number(ts);
+  if (!n || !isFinite(n)) return '—';
+  try {
+    return new Date(n * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'});
+  } catch (e) { return '—'; }
+}
+function renderTargets(targets) {
+  return (targets || []).map(t => {
+    const file = escHtml(t && (t.file || t.file_path || t.path) || '');
+    const sym = escHtml(t && (t.symbol || t.symbol_name) || '');
+    if (!file && !sym) return '';
+    return `<span class="ana-target">${file}${sym ? '::' + sym : ''}</span>`;
+  }).join('');
+}
+// ott6: 新增函数：渲染单个集群的诊断报告、分析计划、医生指令与持久任务笔记面板
+function renderAnalysisPanel(c) {
+  const t = T[lang];
+  const a = c.analysis || {};
+  const diag = a.diagnoses || [];
+  const plans = a.plans || [];
+  const directives = a.doctor_directives || [];
+  const notes = a.task_notes || {};
+  const base = a.baseline || {};
+  const wf = base.stage_waterfall || {};
+  const roof = base.roofline || {};
+  const proto = a.search_protocol || {};
+  const obj = a.objective || {};
+  const hot = a.hotspots || [];
+  const boot = a.bootstrap || {};
+  const latestPlans = Object.values(a.latest_by_agent || {});
+  const planItems = (latestPlans.length ? latestPlans : plans.slice(-12).reverse());
+  const displayHour = lang === 'zh' ? '小时' : 'h';
+
+  const diagTimeline = diag.slice(-18).reverse().map(d => {
+    const targets = renderTargets(d.inspect_targets);
+    const meta = [d.source || '', d.kind || '', d.agent_id || d.role || '',
+      (d.round !== undefined && d.round !== null) ? `${t.anaRound}${d.round}` : ''].filter(Boolean).map(escHtml).join(' · ');
+    const status = d.status ? `<span class="ana-chip muted">${escHtml(d.status)}</span>` : '';
+    const cat = d.root_cause_category ? `<span class="ana-chip warn">${escHtml(d.root_cause_category)}</span>` : '';
+    return `<div class="ana-item">
+      <div class="ana-item-head"><span>${meta}</span><span>${fmtLocalTs(d.ts)} ${status}${cat}</span></div>
+      <div class="ana-item-body">${escHtml(d.diagnosis || '—')}</div>
+      ${d.next_round_directive && d.next_round_directive !== d.diagnosis ? `<div class="ana-item-sub"><b>${t.anaDirective}:</b> ${escHtml(d.next_round_directive)}</div>` : ''}
+      ${targets ? `<div>${targets}</div>` : ''}
+    </div>`;
+  }).join('');
+
+  const directiveHtml = directives.slice(-6).reverse().map(d => `
+    <div class="ana-item">
+      <div class="ana-item-head">
+        <span>${escHtml(d.agent_id || d.role || '')} · ${t.anaRound}${escHtml(d.round ?? '—')}</span>
+        <span>${escHtml(d.root_cause_category || 'diagnosis')}</span>
+      </div>
+      <div class="ana-item-body">${escHtml(d.diagnosis || '')}</div>
+      <div class="ana-item-sub"><b>${t.anaDirective}:</b> ${escHtml(d.next_round_directive || '')}</div>
+      ${d.ban_launch_keys && d.ban_launch_keys.length ? `<div class="ana-item-sub">ban: ${d.ban_launch_keys.map(escHtml).join(', ')}</div>` : ''}
+      ${renderTargets(d.inspect_targets)}
+    </div>`).join('');
+
+  const planHtml = planItems.map(p => `
+    <div class="ana-item">
+      <div class="ana-item-head">
+        <span>${escHtml(p.agent_id || p.role || '')} · ${t.anaRound}${escHtml(p.round ?? '—')}</span>
+        <span>${escHtml(p.source || 'analyze')}${p.eval_mode ? ' · ' + escHtml(p.eval_mode) : ''}</span>
+      </div>
+      <div class="ana-item-body">${escHtml(p.summary || p.diagnosis || '—')}</div>
+      ${p.target_scope ? `<div class="ana-scope">${escHtml(p.target_scope)}</div>` : ''}
+      ${renderTargets(p.inspect_targets)}
+    </div>`).join('');
+
+  const hotHtml = hot.slice(0, 6).map(h =>
+    `<span class="ana-hotspot">${escHtml(h.kernel || '')} · ${escHtml(h.share_pct ?? '—')}% (${escHtml(h.self_ms ?? '—')} ms)</span>`
+  ).join('');
+
+  const nextTargetsHtml = (a.next_targets || []).map(nt =>
+    `<div class="ana-item-sub">• <span class="ana-target">${escHtml(nt.file || '')}${nt.symbol ? '::' + escHtml(nt.symbol) : ''}</span> ${escHtml(nt.reason || '')}</div>`
+  ).join('') || `<div class="ana-item-sub">${t.anaTargetsEmpty}</div>`;
+
+  const facts = (notes.confirmed_facts || []).slice(-12).reverse();
+  const falsified = (notes.falsified_hypotheses || []).slice(-12).reverse();
+  const clues = (notes.open_clues || []).slice(-12);
+  const factsHtml = facts.map(f => `<li>${escHtml(f)}</li>`).join('') || `<li>${t.anaFactsEmpty}</li>`;
+  const falsHtml = falsified.map(x =>
+    `<li>${x.round !== undefined ? `[${t.anaRound}${escHtml(x.round)}] ` : ''}${escHtml(x.hypothesis || '')}${x.reason ? ' — ' + escHtml(x.reason) : ''}</li>`
+  ).join('') || `<li>${t.anaFactsEmpty}</li>`;
+  const cluesHtml = clues.map(cl => `<li>${escHtml(cl)}</li>`).join('') || `<li>${t.anaCluesEmpty}</li>`;
+
+  const bestTok = base.current_best_tok_s || c.best_tok_s || 0;
+  const baseTok = base.baseline_tok_s || c.baseline_tok_s || 0;
+  const solCeil = roof.sol_max_output_tok_s || a.objective && (a.objective.sol_max_output_tok_s) || '—';
+  const prefillPct = wf.estimated_prefill_share_pct;
+  const decodePct = wf.estimated_decode_share_pct;
+  const bottleneck = base.primary_bottleneck_stage || (wf.primary_bottleneck_stage) || '—';
+  const bootStatus = boot.status || '';
+  const updatedStr = a.updated_ts ? `${t.anaUpdated}: ${fmtLocalTs(a.updated_ts)}` : '';
+
+  return `
+    <div class="section-h">
+      <span>${t.anaSection}</span>
+      <span style="font-size:11px;font-weight:500;color:var(--muted);">${t.anaSub}${updatedStr ? ' · ' + updatedStr : ''}</span>
+    </div>
+    <div class="analysis-grid">
+      <div class="analysis-box">
+        <div class="analysis-box-head">
+          <span>${t.anaReport}</span>
+          <span style="font-size:11px;color:var(--muted);">${diag.length} ${lang === 'zh' ? '条诊断事件' : 'diagnosis events'}</span>
+        </div>
+        <div class="analysis-summary-row">
+          <span class="ana-chip">${t.anaBottleneck}: ${escHtml(bottleneck)}</span>
+          <span class="ana-chip muted">${t.anaSOL}: ${escHtml(solCeil)} tok/s</span>
+          ${prefillPct !== undefined ? `<span class="ana-chip ok">${t.anaStage}: Prefill ~${escHtml(prefillPct)}% / Decode ~${escHtml(decodePct ?? '—')}%</span>` : ''}
+          ${bootStatus ? `<span class="ana-chip ok">${t.anaBootstrap}: ${escHtml(bootStatus)}</span>` : ''}
+          ${baseTok > 0 ? `<span class="ana-chip muted">${escHtml(baseTok)} → ${escHtml(bestTok)} tok/s</span>` : ''}
+        </div>
+        <div class="ana-stat"><b>${t.anaGoal}:</b> ${escHtml(obj.goal || '—')} · ${lang === 'zh' ? '模型' : 'Model'}: <b>${escHtml(a.model_name || c.model || '—')}</b> · ${escHtml(a.topology_summary || c.card || '')}</div>
+        ${hotHtml ? `<div class="ana-stat"><b>${t.anaHotspots}:</b><br>${hotHtml}</div>` : ''}
+        ${planHtml ? '' : ''}
+        <div class="ana-stat" style="margin-bottom:5px;"><b>${t.anaTimeline}</b> <span style="color:#64748b;">(${t.anaTimelineLimit})</span></div>
+        <div class="ana-scroll">${diagTimeline || `<div class="ana-item-sub">${t.anaNone}</div>`}</div>
+      </div>
+
+      <div class="analysis-box">
+        <div class="analysis-box-head">
+          <span>${t.anaPlan}</span>
+          <span style="font-size:11px;color:var(--muted);">${plans.length} ${lang === 'zh' ? '条计划' : 'plans'}</span>
+        </div>
+        <div class="analysis-summary-row">
+          <span class="ana-chip">${t.anaAgentMode}: ${escHtml(proto.agent_mode || '—')}</span>
+          ${proto.search_budget_minutes ? `<span class="ana-chip muted">${t.anaBudget}: ${escHtml(proto.search_budget_minutes)} min</span>` : ''}
+          ${proto.quality_scope ? `<span class="ana-chip muted">${escHtml(proto.quality_scope)}</span>` : ''}
+          ${obj.workflow_generation ? `<span class="ana-chip ok">Gen ${escHtml(obj.workflow_generation)} · ${escHtml(obj.workflow_mode || '')}</span>` : ''}
+        </div>
+        <div class="ana-stat"><b>${t.anaDirections} (${directives.length})</b></div>
+        ${directiveHtml ? `<div class="ana-scroll" style="max-height:170px;margin-bottom:8px;">${directiveHtml}</div>` : ''}
+        <div class="ana-stat"><b>${t.anaPlans} (${planItems.length})</b></div>
+        <div class="ana-scroll">${planHtml || `<div class="ana-item-sub">${t.anaNoPlans}</div>`}</div>
+        <div class="ana-stat" style="margin-top:9px;"><b>${t.anaTargets}</b></div>
+        ${nextTargetsHtml}
+      </div>
+    </div>
+
+    <div class="table-box" style="margin-bottom:16px;">
+      <div style="font-weight:700;font-size:12.5px;margin-bottom:8px;color:#cbd5e1;">${t.anaNotes}</div>
+      <div class="notes-grid">
+        <div class="note-col facts"><h4>${t.anaFacts} (${facts.length})</h4><ul>${factsHtml}</ul></div>
+        <div class="note-col falsified"><h4>${t.anaFalsified} (${falsified.length})</h4><ul>${falsHtml}</ul></div>
+        <div class="note-col clues"><h4>${t.anaClues} (${clues.length})</h4><ul>${cluesHtml}</ul></div>
+      </div>
+    </div>`;
+}
+
 function renderClusterCard(c) {
   const t = T[lang];
   const isDone = c.status === 'stopped_manual' && (c.stop_reason || '').includes('max_minutes');
@@ -492,6 +743,7 @@ function renderClusterCard(c) {
         </div>
         <div class="ag-stage">[${ag.stage}]</div>
         <div class="ag-detail">${ag.detail || '—'}</div>
+        ${ag.latest_plan ? `<div class="ag-plan">🧭 [${escHtml(ag.latest_plan.source || 'plan')} ${t.anaRound}${escHtml(ag.latest_plan.round ?? '—')}] ${escHtml(ag.latest_plan.summary || '')}${ag.latest_plan.target_scope ? ` · <span style="font-family:monospace;color:#5eead4;">${escHtml(ag.latest_plan.target_scope)}</span>` : ''}</div>` : ''}
         <div class="ag-foot">
           <span>${t.accShort} <b>${ag.accepts}</b> / ${t.rejShort} ${ag.rejects}</span>
           <span>Tokens: ${((ag.prompt_tokens + ag.completion_tokens)/1000).toFixed(1)}k</span>
@@ -574,6 +826,8 @@ function renderClusterCard(c) {
           ${buildStepSvgChart(c.trajectory)}
         </div>
       </div>
+
+      ${renderAnalysisPanel(c)}
 
       <div class="section-h">
         <span>🤖 ${t.agSection} (${c.working_agents} ${t.activeWord} / ${c.total_agents})</span>

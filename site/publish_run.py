@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # Copyright 2026 RedRSI Team, RAI Studio (Xiaohongshu Inc.)
 # SPDX-License-Identifier: Apache-2.0
-"""Publish or live-stream a RedRSI-Serve run directory (`shared_board.json`) to `site/data/live_runs.json`.
+"""ott6-modified: Publish or live-stream a RedRSI-Serve run directory (`shared_board.json`) to `site/data/live_runs.json`.
 
 Zero third-party dependencies (Python >= 3.9 standard library only).
 
@@ -22,7 +22,7 @@ import pathlib
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 
 SITE_DIR = pathlib.Path(__file__).resolve().parent
@@ -44,6 +44,73 @@ def _now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).astimezone().isoformat(timespec="seconds")
 
 
+# ott6: 新增函数：读取运行目录的分析报告/诊断计划/任务笔记，并裁剪为站点观测台所需的诊断与计划载荷。
+def _load_analysis_summary(run_dir: pathlib.Path) -> Dict[str, Any]:
+    try:
+        repo_root = str(SITE_DIR.parent)
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from redrsi_serve.analysis_artifacts import compact_analysis_for_ui, load_analysis_artifacts
+        compact = compact_analysis_for_ui(load_analysis_artifacts(run_dir))
+    except Exception:
+        compact = {}
+        for key, fn in (("report", "analysis_report.json"), ("plan", "analysis_plan.json"), ("notes", "task_notes.json")):
+            fp = run_dir / fn
+            if fp.is_file():
+                try:
+                    compact[key] = json.loads(fp.read_text(encoding="utf-8"))
+                except Exception:
+                    pass
+        if not compact:
+            return {}
+        rep = compact.get("report") or {}
+        plan_obj = compact.get("plan") or {}
+        compact = {
+            "baseline": rep.get("baseline") or {},
+            "diagnoses": (rep.get("diagnoses") or [])[-12:],
+            "plans": (plan_obj.get("plans") or [])[-12:],
+            "doctor_directives": (plan_obj.get("doctor_directives") or [])[-6:],
+            "latest_by_agent": plan_obj.get("latest_by_agent") or {},
+            "objective": plan_obj.get("objective") or {},
+            "search_protocol": plan_obj.get("search_protocol") or {},
+            "hotspots": (rep.get("hotspots") or [])[-8:],
+            "task_notes": compact.get("notes") or {},
+            "next_targets": plan_obj.get("next_targets") or [],
+            "model_name": rep.get("model_name", ""),
+            "topology_summary": rep.get("topology_summary", ""),
+            "updated_ts": rep.get("updated_ts") or plan_obj.get("updated_ts"),
+        }
+    if not compact:
+        return {}
+    notes = compact.get("task_notes") or {}
+    return {
+        "diagnosis_report": {
+            "updated_ts": compact.get("updated_ts"),
+            "model_name": compact.get("model_name", ""),
+            "topology_summary": compact.get("topology_summary", ""),
+            "baseline": compact.get("baseline") or {},
+            "hotspots": (compact.get("hotspots") or [])[:8],
+            "diagnoses": (compact.get("diagnoses") or [])[-12:],
+            "bootstrap": compact.get("bootstrap") or {},
+            "summary": compact.get("summary") or {},
+        },
+        "analysis_plan": {
+            "updated_ts": compact.get("updated_ts"),
+            "objective": compact.get("objective") or {},
+            "search_protocol": compact.get("search_protocol") or {},
+            "plans": (compact.get("plans") or [])[-12:],
+            "doctor_directives": (compact.get("doctor_directives") or [])[-6:],
+            "latest_by_agent": compact.get("latest_by_agent") or {},
+            "next_targets": (compact.get("next_targets") or [])[:10],
+            "task_notes": {
+                "confirmed_facts": (notes.get("confirmed_facts") or [])[-12:],
+                "falsified_hypotheses": (notes.get("falsified_hypotheses") or [])[-12:],
+                "open_clues": (notes.get("open_clues") or [])[-12:],
+            },
+        },
+    }
+
+
 def convert_shared_board(
     board: Dict[str, Any],
     *,
@@ -54,6 +121,7 @@ def convert_shared_board(
     model: str,
     engine: str,
     force_status: str = "",
+    analysis: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     raw_status = str(board.get("status", "running")).lower()
     if force_status:
@@ -119,7 +187,7 @@ def convert_shared_board(
     delta_p = board.get("max_delta_p", 0.0)
     fidelity_str = f"Lossless Gate Pass · Δp = {float(delta_p):.4f}" if delta_p is not None else "Lossless Gate Pass"
 
-    return {
+    entry: Dict[str, Any] = {
         "id": run_id,
         "status": status,
         "featured": status == "LIVE",
@@ -142,6 +210,13 @@ def convert_shared_board(
         "active_agents": roles_seen or ["global_coordinator", "schedule", "kernel_attn", "spec_graph"],
         "milestones": milestones,
     }
+    # ott6: 将持久化诊断报告与分析计划摘要随站点轨迹一起发布，供站点观测台展示。
+    if isinstance(analysis, dict):
+        if analysis.get("diagnosis_report"):
+            entry["diagnosis_report"] = analysis["diagnosis_report"]
+        if analysis.get("analysis_plan"):
+            entry["analysis_plan"] = analysis["analysis_plan"]
+    return entry
 
 
 def upsert_feed(feed_path: pathlib.Path, entry: Dict[str, Any]) -> None:
@@ -190,6 +265,8 @@ def main() -> int:
         model = args.model or pathlib.Path(str(board.get("model_path") or "LLM")).name
         engine = args.engine or str(board.get("engine_kind") or "SGLang / vLLM")
         title_en = args.title or f"{cluster} · {model}"
+        # ott6: 发布前加载持久化的诊断报告与分析计划产物。
+        analysis_summary = _load_analysis_summary(run_dir)
         entry = convert_shared_board(
             board,
             run_id=run_id,
@@ -199,6 +276,7 @@ def main() -> int:
             model=model,
             engine=engine,
             force_status=args.status,
+            analysis=analysis_summary,
         )
         upsert_feed(feed_path, entry)
         print(
