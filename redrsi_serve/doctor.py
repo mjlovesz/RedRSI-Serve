@@ -80,6 +80,9 @@ def _detect_engine_state(
 
     if explicit_kind and explicit_kind != "auto":
         recommended = explicit_kind
+    elif accel_vendor == "ppu":
+        # Zhenwu PPU runs SGLang through a CUDA-compat layer (no vLLM/torch_npu).
+        recommended = "sglang"
     elif accel_vendor == "ascend" or pkgs.get("vllm_ascend"):
         recommended = "vllm"
     elif pkgs.get("sglang"):
@@ -297,7 +300,11 @@ def _build_recommended_commands(
     sample_scenario = (
         "vllm-ascend-16xAscend910C-DS-V4.1"
         if accel_vendor == "ascend"
-        else ("vllm-8xH800-Qwen-27B" if eng_arg == "vllm" else "sglang-8xH800-Qwen-27B")
+        else (
+            "sglang-16xPPU-ZW810E-DS-V4.1"
+            if accel_vendor == "ppu"
+            else ("vllm-8xH800-Qwen-27B" if eng_arg == "vllm" else "sglang-8xH800-Qwen-27B")
+        )
     )
     return {
         "preflight_tests": "PYTHONPATH=. python3 -m unittest discover -s tests",

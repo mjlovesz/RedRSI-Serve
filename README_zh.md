@@ -203,6 +203,7 @@ EOF
 | [`sglang-hotswap`](./engines/hotswap-runtime/sglang-hotswap/) | [`sgl-project/sglang`](https://github.com/sgl-project/sglang) (`v0.4.6+`) | `ReqToTokenPool` 与 `GraphSharedOutput` 显存原地扩容、零拷贝 CUDA IPC `WeightCache` 与投机解码共存、全 Rank ZMQ 热更新 Hook | [EN](./engines/hotswap-runtime/sglang-hotswap/README.md) · [中文](./engines/hotswap-runtime/sglang-hotswap/README_zh.md) |
 | [`vllm-hotswap`](./engines/hotswap-runtime/vllm-hotswap/) | [`vllm-project/vllm`](https://github.com/vllm-project/vllm) (`v0.8.5+`) | Token 鉴权 `/orsi/control` 分布式控制路由、`RSIWorkerExtension` 幂等 `@CustomOp` 原地重绑定与 `CUDAGraphWrapper` 重捕获 | [EN](./engines/hotswap-runtime/vllm-hotswap/README.md) · [中文](./engines/hotswap-runtime/vllm-hotswap/README_zh.md) |
 | [`vllm-ascend-hotswap`](./engines/hotswap-runtime/vllm-ascend-hotswap/) | [`vllm-project/vllm-ascend`](https://github.com/vllm-project/vllm-ascend) (`v0.8.5rc1+`) | 昇腾 `ACLGraphWrapper` 全局图内存池安全重建（`torch_npu`）、Triton-Ascend 热替换、CANN `StaticKernel` 持久化缓存 | [EN](./engines/hotswap-runtime/vllm-ascend-hotswap/README.md) · [中文](./engines/hotswap-runtime/vllm-ascend-hotswap/README_zh.md) |
+| [`ppu-sglang-hotswap`](./engines/hotswap-runtime/ppu-sglang-hotswap/) | [`sgl-project/sglang`](https://github.com/sgl-project/sglang) PPU 分支（CUDA 兼容层、`xpu_graph`） | 平头哥 `PPU-ZW810E` 经 SGLang 接入：原地显存扩容与图重捕获（`vendor=ppu`、`ppu-smi` 识别）、全 Rank ZMQ 热更新钩子 | [EN](./engines/hotswap-runtime/ppu-sglang-hotswap/README.md) · [中文](./engines/hotswap-runtime/ppu-sglang-hotswap/README_zh.md) |
 
 ### 2. 技术报告全场景无损优化引擎发布包（[`engines/releases/`](./engines/releases/)）
 

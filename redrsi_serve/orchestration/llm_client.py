@@ -132,12 +132,26 @@ class OpenAICompatibleLLMClient:
         board: Optional[SharedOptimizationBoard] = None,
     ) -> Tuple[Dict[str, Any], float, float]:
         import hashlib
+        # Reasoning models (e.g. DeepSeek-V4.1-Flash) spend the entire
+        # completion budget inside <think> when reasoning_effort is sent, so
+        # the JSON decision is never emitted (finish_reason=length,
+        # reasoning_tokens == completion_tokens). Measured on the live solver:
+        # reasoning_effort=low/medium -> truncated/no candidate; with thinking
+        # disabled -> immediate valid JSON, finish_reason=stop. Default to a
+        # non-thinking JSON decision; allow explicit opt-in via env for models
+        # that need reasoning. `reasoning_effort` is kept in the signature for
+        # call-site compatibility but is not forwarded by default.
+        disable_thinking = os.environ.get("REDRSI_LLM_DISABLE_THINKING", "1").strip().lower() not in ("0", "false", "no")
         payload: Dict[str, Any] = {
             "model": self.model,
             "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
-            "temperature": temperature, "max_tokens": max_tokens, "reasoning_effort": reasoning_effort,
+            "temperature": temperature, "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
         }
+        if disable_thinking:
+            payload["chat_template_kwargs"] = {"thinking": False}
+        elif reasoning_effort:
+            payload["reasoning_effort"] = reasoning_effort
         opener = _DIRECT_OPENER if self._use_direct else _ENV_OPENER
         t0 = time.monotonic()
         total_completion = 0
@@ -153,7 +167,9 @@ class OpenAICompatibleLLMClient:
                 if exc.code != 400:
                     raise
                 details = exc.read().decode(errors="replace")
-                if "reasoning_effort" in details and "reasoning_effort" in payload:
+                if "chat_template_kwargs" in details and "chat_template_kwargs" in payload:
+                    payload.pop("chat_template_kwargs")
+                elif "reasoning_effort" in details and "reasoning_effort" in payload:
                     payload.pop("reasoning_effort")
                 elif "response_format" in payload:
                     payload.pop("response_format")
@@ -205,7 +221,14 @@ class OpenAICompatibleLLMClient:
                     audit_dir.mkdir(parents=True, exist_ok=True)
                     (audit_dir/f"{time.time_ns()}-{uuid.uuid4().hex[:6]}.json").write_text(json.dumps(audit))
                 payload["max_tokens"] = min(32768, payload["max_tokens"]*2)
-                payload["messages"][-1]["content"] = user_prompt + "\nPrevious response was incomplete or a placeholder. Return a complete concrete JSON decision using the supplied schema; if evidence is insufficient, use the schema's supported investigation or abstention action."
+                payload["chat_template_kwargs"] = {"thinking": False}
+                payload.pop("reasoning_effort", None)
+                payload["messages"][-1]["content"] = (
+                    user_prompt
+                    + "\nPrevious response was truncated or a placeholder. Do NOT emit reasoning or <think> blocks. "
+                    + "Return a complete, concrete JSON decision directly using the supplied schema (start with '{' and end with '}'); "
+                    + "if evidence is insufficient, use the schema's supported investigation or abstention action."
+                )
         raise ValueError(f"No complete grounded LLM response after bounded retries: {last_error}")
 
     def chat_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.35, timeout: float = 150.0) -> Dict[str, Any]:

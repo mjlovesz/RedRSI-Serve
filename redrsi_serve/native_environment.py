@@ -29,6 +29,25 @@ _ASCEND_DRIVER_LIB_DIRS = (
     "/usr/local/Ascend/driver/lib64/driver",
 )
 
+# Alibaba Pingtouge Zhenwu PPU (PPU-ZW810E): the serving container inherits the
+# host CUDA-compat PyTorch fork and PPU runtime libraries through PPU_* variables
+# plus the SDK library dirs.  These must survive SSH/login env scrubbing just like
+# the Ascend prefixes above, otherwise SGLang loses the device at launch time.
+_PPU_ENV_PREFIXES = (
+    "PPU_",
+    "ALIXPU_",
+    "PCCL_",
+    "PDSH_",
+)
+
+_PPU_DRIVER_LIB_DIRS = (
+    "/usr/local/PPU_SDK/lib",
+    "/usr/local/PPU_SDK/lib64",
+    "/opt/pg1/lib",
+    "/opt/pg1/lib64",
+    "/usr/local/lib",
+)
+
 _RDMA_PRELOAD_LIB = pathlib.Path("/host-lib64/libhrn5-rdmav34.so")
 
 
@@ -76,23 +95,38 @@ def native_environment(
     pid1_environment: Optional[Mapping[str, str]] = None,
     package_roots: Optional[Iterable[object]] = None,
     ascend_present: Optional[bool] = None,
+    ppu_present: Optional[bool] = None,
 ) -> Dict[str, str]:
-    """Enrich `environment` with Ascend driver, HCCL, and custom OPP library paths."""
+    """Enrich `environment` with Ascend driver / HCCL / OPP or PPU runtime library paths."""
     result = dict(environment)
     if ascend_present is None:
         ascend_present = pathlib.Path("/dev/davinci_manager").exists() or bool(
             result.get("ASCEND_VISIBLE_DEVICES")
         )
-    if not ascend_present:
+    if ppu_present is None:
+        ppu_present = any(k in result for k in ("PPU_SDK", "PPU_HOME", "PPU_VERSION")) or pathlib.Path(
+            "/usr/local/PPU_SDK"
+        ).exists()
+    if not ascend_present and not ppu_present:
         return result
 
     pid1_env = dict(pid1_environment) if pid1_environment is not None else _read_pid1_environment()
-    for key, value in pid1_env.items():
-        if key.startswith(_ASCEND_ENV_PREFIXES):
-            result.setdefault(key, value)
+    if ascend_present:
+        for key, value in pid1_env.items():
+            if key.startswith(_ASCEND_ENV_PREFIXES):
+                result.setdefault(key, value)
+    if ppu_present:
+        for key, value in pid1_env.items():
+            if key.startswith(_PPU_ENV_PREFIXES):
+                result.setdefault(key, value)
 
     for key in ("LD_LIBRARY_PATH", "PATH", "PYTHONPATH"):
         result[key] = merge_paths(pid1_env.get(key), result.get(key))
+
+    if ppu_present:
+        ppu_libs = [path for path in _PPU_DRIVER_LIB_DIRS if pathlib.Path(path).is_dir()]
+        if ppu_libs:
+            result["LD_LIBRARY_PATH"] = merge_paths(*ppu_libs, result.get("LD_LIBRARY_PATH"))
 
     driver_libs = [path for path in _ASCEND_DRIVER_LIB_DIRS if pathlib.Path(path).is_dir()]
     if driver_libs:

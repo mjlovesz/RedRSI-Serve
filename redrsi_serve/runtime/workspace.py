@@ -73,6 +73,36 @@ from redrsi_serve.source_control import clone_independent
 from redrsi_serve.workload_observation import observe_sglang_workers
 
 
+def cuda_extension_build_plan(accelerator_profile: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Derive how a native CUDA extension source is compiled for this accelerator.
+
+    The old logic keyed off `vendor in ("nvidia", "rocm")`, which made PPU
+    (`vendor=ppu`, but `native_ext_backend=nvcc_cuda`) fall into the `.cpp`
+    branch and skip `--use_fast_math`. PPU exposes CUDA-compat PyTorch and
+    compiles `.cu`/fast-math through the nvcc-compatible toolchain just like
+    NVIDIA (see skills/ppu-810e/SKILL.md). Key off `native_ext_backend` instead
+    so every CUDA-toolchain vendor is treated consistently, with a vendor-based
+    fallback for older profiles that lack the field.
+    """
+    profile = accelerator_profile or {}
+    backend = str(profile.get("native_ext_backend") or "").strip().lower()
+    vendor = str(profile.get("vendor") or "").strip().lower()
+    if not backend:
+        # Backward compatibility with profiles predating native_ext_backend.
+        backend = "nvcc_cuda" if vendor in ("nvidia", "rocm") else "cpp_ascend"
+    nvcc_like = backend in ("nvcc_cuda", "nvcc", "cuda")
+    hip_like = backend in ("hip_rocm", "hip")
+    return {
+        # nvcc/hip toolchains compile CUDA/HIP sources as .cu; C++/Ascend use .cpp.
+        "cuda_suffix": ".cu" if (nvcc_like or hip_like) else ".cpp",
+        # --use_fast_math is an nvcc flag; HIP and plain C++ do not take it.
+        "use_fast_math": nvcc_like,
+        # TORCH_CUDA_ARCH_LIST is only useful when the profile measured a real
+        # CUDA arch (NVIDIA). PPU's CUDA-compat layer does not expose one.
+        "set_cuda_arch": nvcc_like and bool(str(profile.get("torch_cuda_arch") or "").strip()),
+    }
+
+
 class EngineWorkspaceMixin:
     """Manages isolated engine git worktrees, peer node sync, CLI schema, and CPU precompilation."""
 
@@ -780,11 +810,10 @@ class EngineWorkspaceMixin:
         ext_dir = self.csrc_build_dir / f"build_{ext.ext_name}"
         ext_dir.mkdir(parents=True, exist_ok=True)
 
-        vendor = str(self.accelerator_profile.get("vendor") or "nvidia")
+        plan = cuda_extension_build_plan(self.accelerator_profile)
         sources: List[str] = []
         if (ext.cuda_source or "").strip():
-            suffix = ".cu" if vendor in ("nvidia", "rocm") else ".cpp"
-            src_p = ext_dir / f"{ext.ext_name}_kernel{suffix}"
+            src_p = ext_dir / f"{ext.ext_name}_kernel{plan['cuda_suffix']}"
             src_p.write_text(ext.cuda_source, encoding="utf-8")
             sources.append(str(src_p))
         if (ext.cpp_source or "").strip():
@@ -792,7 +821,7 @@ class EngineWorkspaceMixin:
             cpp_p.write_text(ext.cpp_source, encoding="utf-8")
             sources.append(str(cpp_p))
 
-        cflags = ["-O3"] + (["--use_fast_math"] if vendor == "nvidia" else []) + [str(f) for f in (ext.extra_cuda_cflags or [])]
+        cflags = ["-O3"] + (["--use_fast_math"] if plan["use_fast_math"] else []) + [str(f) for f in (ext.extra_cuda_cflags or [])]
         compile_script = (
             "import torch.utils.cpp_extension as ce\n"
             f"ce.load(name={ext.ext_name!r}, sources={sources!r}, "
@@ -805,7 +834,7 @@ class EngineWorkspaceMixin:
         env.pop('OPEN_RSI_V12_CMD_DIR',None)
         env['OPEN_RSI_V12_HOT_HOOK']='0'
         detected_cuda_arch = str(self.accelerator_profile.get("torch_cuda_arch") or "").strip()
-        if vendor == "nvidia" and detected_cuda_arch:
+        if plan["set_cuda_arch"] and detected_cuda_arch:
             env.setdefault("TORCH_CUDA_ARCH_LIST", detected_cuda_arch)
         env.setdefault("MAX_JOBS", "8")
 

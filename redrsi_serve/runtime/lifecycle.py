@@ -73,6 +73,60 @@ from redrsi_serve.source_control import clone_independent
 from redrsi_serve.workload_observation import observe_sglang_workers
 
 
+def first_boot_timeout_for(vendor: str, env_override: Optional[str] = None) -> float:
+    """Startup deadline for the very first cold boot (no measured baseline yet).
+
+    PPU/SGLang INT8 cold bring-up runs DeepGEMM JIT precompile and can take 30-50 min;
+    the legacy flat 900s cap aborted it mid-JIT and triggered the safe-boot ladder.
+    Other accelerators keep the original 900s. REDRSI_FIRST_BOOT_TIMEOUT_S overrides.
+    """
+    default = 3600.0 if str(vendor or "").lower() == "ppu" else 900.0
+    if env_override:
+        try:
+            return float(env_override)
+        except (TypeError, ValueError):
+            pass
+    return default
+
+
+def reload_timeout_for(vendor: str, first_boot_timeout: float, env_override: Optional[str] = None) -> float:
+    """Absolute startup deadline for a *reload* (a trial reconfigures the engine).
+
+    The legacy reload cap was baseline_startup_sec * 1.45 + headroom (~1015s) on
+    PPU. A structural trial (e.g. switching MoE EP backend) invalidates the JIT
+    cache and triggers brand-new DeepGEMM kernel-shape precompilation that can
+    queue for 15-30 min -- far beyond a cold baseline that reused the warm cache.
+    Such trials were rolled back with "Engine startup timed out after 1015s".
+    On PPU use the full first-boot budget for reloads; other accelerators keep the
+    original 540s cap. REDRSI_RELOAD_TIMEOUT_S overrides.
+    """
+    if env_override:
+        try:
+            return float(env_override)
+        except (TypeError, ValueError):
+            pass
+    if str(vendor or "").lower() == "ppu":
+        return float(first_boot_timeout)
+    return 540.0
+
+
+def startup_stall_timeout_for(vendor: str, env_override: Optional[str] = None) -> float:
+    """Max seconds with zero log growth before declaring a *reload* stalled.
+
+    On PPU, a hot-patched trial that changes a communication/JIT knob can stay silent
+    for minutes while DeepGEMM compiles new kernel shapes. The legacy 85s fast-abort
+    kills that compile and rejects the trial. PPU keeps a generous budget; other
+    accelerators retain 85s. REDRSI_STALL_TIMEOUT_S overrides.
+    """
+    default = 600.0 if str(vendor or "").lower() == "ppu" else 85.0
+    if env_override:
+        try:
+            return float(env_override)
+        except (TypeError, ValueError):
+            pass
+    return default
+
+
 class EngineLifecycleMixin:
     """Manages process environment, IPC weight-cache daemon, startup/restart, and clean shutdown."""
 
@@ -675,17 +729,33 @@ class EngineLifecycleMixin:
                 or (not boot_launch.get("disable_cuda_graph") and not boot_launch.get("disable_decode_cuda_graph"))
             )
             extra_headroom = 150.0 if has_spec_or_cg else 45.0
-            boot_timeout_s = (
-                max(
+            # First-ever cold boot has no measured baseline. On PPU, SGLang/DeepGEMM
+            # JIT precompile of an INT8 checkpoint can take 30-50 min; a 900s cap
+            # kills it mid-JIT and pushes RedRSI into its safe-boot ladder, which
+            # then strips the quantization override and breaks model loading
+            # (compressed-tensors -> unregistered int8_scaled_mm). Allow a larger
+            # first-boot budget on PPU; keep the original 900s elsewhere.
+            _vendor = str((getattr(self, "accelerator_profile", None) or {}).get("vendor") or "")
+            first_boot_timeout = first_boot_timeout_for(_vendor, os.environ.get("REDRSI_FIRST_BOOT_TIMEOUT_S"))
+            reload_cap = reload_timeout_for(_vendor, first_boot_timeout, os.environ.get("REDRSI_RELOAD_TIMEOUT_S"))
+            if self.baseline_startup_sec > 0.0 and str(_vendor).lower() == "ppu":
+                # PPU structural reloads can JIT brand-new kernel shapes; the
+                # baseline-scaled estimate is meaningless for them. Use the full
+                # reload budget (first-boot timeout) instead of ~1015s.
+                boot_timeout_s = max(
+                    260.0 if (self.peer_hosts or is_vllm_boot or has_spec_or_cg) else 150.0,
+                    reload_cap,
+                )
+            elif self.baseline_startup_sec > 0.0:
+                boot_timeout_s = max(
                     260.0 if (self.peer_hosts or is_vllm_boot or has_spec_or_cg) else 150.0,
                     min(
-                        540.0,
+                        reload_cap,
                         self.baseline_startup_sec * (1.65 if (self.peer_hosts or is_vllm_boot) else 1.45) + extra_headroom,
                     ),
                 )
-                if self.baseline_startup_sec > 0.0
-                else 900.0
-            )
+            else:
+                boot_timeout_s = first_boot_timeout
             deadline = time.monotonic() + boot_timeout_s
             last_log_sz = -1
             last_log_growth_ts = time.monotonic()
@@ -698,9 +768,10 @@ class EngineLifecycleMixin:
                 if cur_sz != last_log_sz:
                     last_log_sz = cur_sz
                     last_log_growth_ts = time.monotonic()
-                elif self.baseline_startup_sec > 0.0 and (time.monotonic() - t_boot) > 45.0 and (time.monotonic() - last_log_growth_ts) > 85.0:
+                elif self.baseline_startup_sec > 0.0 and (time.monotonic() - t_boot) > 45.0 and (time.monotonic() - last_log_growth_ts) > startup_stall_timeout_for(_vendor, os.environ.get("REDRSI_STALL_TIMEOUT_S")):
                     self.stop_server()
-                    raise RuntimeError(f"Engine startup stalled (0 bytes log output for 85s; fast-aborted instead of waiting {int(boot_timeout_s)}s)")
+                    _stall_s = startup_stall_timeout_for(_vendor, os.environ.get("REDRSI_STALL_TIMEOUT_S"))
+                    raise RuntimeError(f"Engine startup stalled (0 bytes log output for {int(_stall_s)}s; fast-aborted instead of waiting {int(boot_timeout_s)}s)")
                 from redrsi_serve.diagnostics import terminal_startup_failure
                 fatal=terminal_startup_failure(log_path)
                 if fatal:

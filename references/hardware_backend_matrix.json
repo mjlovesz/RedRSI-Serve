@@ -35,6 +35,18 @@
       ]
     }
   },
+  "ppu_profiles": {
+    "ppu_zw810e": {
+      "arch_label": "Alibaba Pingtouge Zhenwu PPU (PPU-ZW810E) via SGLang CUDA-compat",
+      "engine_kind": "sglang",
+      "vendor": "ppu",
+      "visible_env": "CUDA_VISIBLE_DEVICES",
+      "device_api": "torch.cuda",
+      "memory_gib_per_device": 96.0,
+      "detection": ["ppu-smi -L", "PPU_SDK / PPU_HOME / PPU_VERSION env", "torch.cuda.get_device_name -> PPU-ZW810E"],
+      "notes": "torch.xpu namespace exists but has no devices; NCCL/HCCL skills do not apply. Use skills/ppu-810e/SKILL.md."
+    }
+  },
   "universal_sglang_rules": [
     {
       "id": "ep_matches_tp_without_a2a",

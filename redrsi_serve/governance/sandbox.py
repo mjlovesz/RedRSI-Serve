@@ -324,6 +324,11 @@ _FOREIGN_VENDOR_TOKENS: Dict[str, Tuple[str, ...]] = {
     "nvidia": ("rocm", "_hip", "aiter", "npu", "ascend", "mindie", "modelslim", "xpu", "musa"),
     "ascend": ("rocm", "_hip", "aiter", "trtllm", "flashinfer", "cutlass", "xpu", "musa"),
     "rocm": ("npu", "ascend", "mindie", "modelslim", "trtllm", "xpu", "musa"),
+    # PPU-ZW810E runs SGLang through a CUDA-compat layer (torch.cuda + flashinfer +
+    # cutlass + deep_gemm are all valid), so only truly foreign vendor tokens are
+    # excluded.  `xpu`/`torch.xpu` here refers to Intel-style XPU, not PPU, and is
+    # dead code on PPU nodes -> filtered.
+    "ppu": ("rocm", "_hip", "aiter", "npu", "ascend", "mindie", "modelslim", "musa"),
 }
 
 

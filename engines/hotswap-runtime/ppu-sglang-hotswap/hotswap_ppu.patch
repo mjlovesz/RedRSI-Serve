@@ -1,0 +1,72 @@
+diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
+--- a/python/sglang/srt/mem_cache/memory_pool.py
++++ b/python/sglang/srt/mem_cache/memory_pool.py
+@@ -88,3 +88,34 @@ class ReqToTokenPool:
+     def available_size(self):
+         return len(self.free_slots)
+ 
++    # [RedRSI-Serve Native Hot-Reload: ReqToTokenPool In-Place Expansion]
++    def orsi_can_expand_in_place(self) -> bool:
++        """True for Transformer ReqToTokenPool without fixed Mamba/Unified state slabs."""
++        return (
++            type(self).__name__ == "ReqToTokenPool"
++            and not hasattr(self, "mamba_pool")
++            and not hasattr(self, "_unified_buffer")
++        )
++
++    def orsi_expand_in_place(self, new_size: int) -> dict:
++        """Dynamically expand request-to-token index table in GPU HBM (<5ms, 0s weight reload)."""
++        target = int(new_size)
++        if target <= int(self.size):
++            return {"expanded": False, "old_size": int(self.size), "new_size": int(self.size)}
++        if not self.orsi_can_expand_in_place():
++            raise RuntimeError(f"{type(self).__name__} requires cold restart to resize to {target}")
++        in_use = int(self.size) - len(self.free_slots)
++        if in_use != 0:
++            raise RuntimeError(f"Cannot expand ReqToTokenPool while {in_use} slot(s) are active")
++        old_size = int(self.size)
++        old_alloc = int(self._alloc_size)
++        new_alloc = target + 1
++        self.req_to_token.resize_((new_alloc, self.max_context_len))
++        self.req_to_token[old_alloc:].zero_()
++        self.req_generation.resize_((new_alloc,))
++        self.req_generation[old_alloc:].zero_()
++        self.size = target
++        self._alloc_size = new_alloc
++        self.free_slots = list(range(1, new_alloc))
++        return {"expanded": True, "old_size": old_size, "new_size": target}
++
+diff --git a/python/sglang/srt/model_executor/graph_shared_output.py b/python/sglang/srt/model_executor/graph_shared_output.py
+--- a/python/sglang/srt/model_executor/graph_shared_output.py
++++ b/python/sglang/srt/model_executor/graph_shared_output.py
+@@ -31,1 +31,13 @@ class GraphSharedOutput:
++    # [RedRSI-Serve Native Hot-Reload: GraphSharedOutput Dynamic Row Expansion]
++    def orsi_expand_in_place(self, new_max_rows: int) -> None:
++        target = int(new_max_rows)
++        if target <= int(self.max_rows):
++            return
++        self.max_rows = target
++        for v_sz, buf in list(self._logits_buffers.items()):
++            buf.resize_((target, v_sz))
++            buf.zero_()
++
+     def get_logits_buffer(self, vocab_size: int, *, rows: int) -> torch.Tensor:
++        if rows > self.max_rows:
++            self.orsi_expand_in_place(rows)
+diff --git a/python/sglang/srt/arg_groups/model_path_hook.py b/python/sglang/srt/arg_groups/model_path_hook.py
+--- a/python/sglang/srt/arg_groups/model_path_hook.py
++++ b/python/sglang/srt/arg_groups/model_path_hook.py
+@@ -42,1 +42,2 @@ def apply_model_path_hooks(cfg):
+-    if cfg.weight_cache_mode != "off" and cfg.speculative_algorithm is not None:
++    # [RedRSI-Serve Native Hot-Reload: WeightCache Client + Speculative Draft Fallback]
++    if cfg.weight_cache_mode == "daemon" and cfg.speculative_algorithm is not None:
+diff --git a/python/sglang/srt/weight_cache/ipc_loader.py b/python/sglang/srt/weight_cache/ipc_loader.py
+--- a/python/sglang/srt/weight_cache/ipc_loader.py
++++ b/python/sglang/srt/weight_cache/ipc_loader.py
+@@ -115,2 +115,6 @@ class IpcModelLoader:
+             if result.get("status") != "ok":
+                 daemon_config = result.get("daemon_config", {})
++                # [RedRSI-Serve Native Hot-Reload: Draft/Topology Mismatch Graceful Client Fallback]
++                if self.weight_cache_mode == "client":
++                    logger.info("[IpcModelLoader] Client draft/config differs from daemon; falling back to RAM PageCache.")
++                    return None

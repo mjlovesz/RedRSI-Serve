@@ -188,8 +188,67 @@ def _resolve_serving_python(python_bin: str = "") -> str:
 
 
 def detect_accelerator_profile(python_bin: str = sys.executable, environment=None) -> Dict[str, Any]:
-    """Auto-detect NVIDIA CUDA (Hopper / GPU-HM / Ada), Huawei Ascend NPU (`950DT`/`910C`), or AMD ROCm."""
+    """Auto-detect NVIDIA CUDA, Huawei Ascend NPU, AMD ROCm, or Alibaba Pingtouge PPU (`PPU-ZW810E`).
+
+    PPU (Zhenwu 810E) is exposed to PyTorch through a CUDA-compatible fork: it is
+    managed by `ppu-smi` (not `nvidia-smi`) and identified by `PPU_*` environment
+    variables, while still answering `torch.cuda.*`.  It must be detected before
+    the generic CUDA branch so it is not mislabeled as an NVIDIA GPU.
+    """
     environment=dict(environment or os.environ)
+    # --- Alibaba Pingtouge Zhenwu PPU (PPU-ZW810E) -------------------------
+    # Runs SGLang through a CUDA-compat torch.cuda layer; NOT torch.xpu, NOT vLLM,
+    # NOT nvidia-smi.  See skills/ppu-810e/SKILL.md for the full platform model.
+    ppu_tool = shutil.which("ppu-smi", path=environment.get("PATH"))
+    ppu_env = any(
+        key in environment
+        for key in ("PPU_SDK", "PPU_HOME", "PPU_VERSION", "PPU_VISIBLE_DEVICES", "PPU_DRIVER_PATH")
+    )
+    if ppu_tool or ppu_env:
+        try:
+            count = 0
+            name = "PPU-ZW810E"
+            raw_inventory = ""
+            if ppu_tool:
+                pr = subprocess.run(["ppu-smi", "-L"], capture_output=True, text=True,
+                                    timeout=6, check=False, env=environment)
+                raw_inventory = pr.stdout or ""
+                inventory_lines = [ln for ln in raw_inventory.splitlines()
+                                   if "PPU" in ln and ":" in ln]
+                count = len(inventory_lines)
+                nm = re.search(r"PPU-ZW\d+[A-Z]*|PPU-[A-Za-z0-9_-]+", raw_inventory)
+                if nm:
+                    name = nm.group(0).strip(" ,:")
+            vis = environment.get("CUDA_VISIBLE_DEVICES", "").strip()
+            vis_cnt = len([x for x in vis.split(",") if x.strip()]) if vis else 0
+            count = vis_cnt or count or 16
+            mem_gb = 96.0  # ZW810E ships 96 GiB HBM per card.
+            try:
+                if ppu_tool:
+                    mr = subprocess.run(
+                        ["ppu-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                        capture_output=True, text=True, timeout=6, check=False, env=environment,
+                    )
+                    first_lines = (mr.stdout or "").strip().splitlines()
+                    if first_lines:
+                        mib = float(first_lines[0].strip().split(",")[0].strip())
+                        if mib > 0:
+                            mem_gb = round(mib / 1024.0, 1)
+            except Exception:
+                pass
+            arch = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "ppu_zw810e"
+            return {
+                "vendor": "ppu",
+                "count": max(1, count),
+                "mem_gb": mem_gb,
+                "name": name,
+                "arch": arch,
+                "visible_env": "CUDA_VISIBLE_DEVICES",
+                "native_ext_backend": "nvcc_cuda",
+            }
+        except Exception:
+            pass
+
     if shutil.which("npu-smi",path=environment.get('PATH')):
         try:
             r = subprocess.run(["npu-smi", "info", "-l"], capture_output=True, text=True, timeout=5, check=False,env=environment)

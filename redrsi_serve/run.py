@@ -789,6 +789,7 @@ def cmd_prepare_engine(args: argparse.Namespace) -> int:
         "sglang": "sglang-hotswap",
         "vllm": "vllm-hotswap",
         "vllm-ascend": "vllm-ascend-hotswap",
+        "ppu": "ppu-sglang-hotswap",
     }
     slug = slug_map[args.backend]
     installer = repo_root / "engines" / "hotswap-runtime" / slug / "install_hotswap_engine.sh"
@@ -964,8 +965,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_web.add_argument("--local-runs-root", default="./runs", help="Local runs root directory to monitor (default: ./runs)")
     p_web.add_argument("--clusters-json", default="", help="Optional multi-cluster SSH inventory JSON (see examples/clusters.example.json)")
 
-    p_prep = sub.add_parser("prepare-engine", help="One-click clone & patch an RSI-adapted Hot-Swap Base Engine (sglang / vllm / vllm-ascend)")
-    p_prep.add_argument("--backend", choices=["sglang", "vllm", "vllm-ascend"], default="sglang", help="Public base engine backend to prepare")
+    p_prep = sub.add_parser("prepare-engine", help="One-click clone & patch an RSI-adapted Hot-Swap Base Engine (sglang / vllm / vllm-ascend / ppu)")
+    p_prep.add_argument("--backend", choices=["sglang", "vllm", "vllm-ascend", "ppu"], default="sglang", help="Public base engine backend to prepare (ppu = PPU-ZW810E via SGLang)")
     p_prep.add_argument("--target", default="", help="Target isolated worktree path (default: ./workspace/<backend>-hotswap)")
     p_prep.add_argument("--source-repo", default="", help="Optional local upstream git checkout to clone from instead of GitHub (offline pods auto-snapshot installed package)")
     p_prep.add_argument("--python-bin", default="", help="Optional Python interpreter path")

@@ -103,7 +103,7 @@ class TestOpenSourceReleaseAndBilingualUI(unittest.TestCase):
             self.assertIn(fig, readme_en)
             self.assertIn(fig, readme_zh)
 
-        for hs in ("sglang-hotswap", "vllm-hotswap", "vllm-ascend-hotswap"):
+        for hs in ("sglang-hotswap", "vllm-hotswap", "vllm-ascend-hotswap", "ppu-sglang-hotswap"):
             hd = REPO_ROOT / "engines" / "hotswap-runtime" / hs
             self.assertTrue((hd / "install_hotswap_engine.sh").is_file())
             self.assertTrue((hd / "launch_hotswap_server.sh").is_file())
