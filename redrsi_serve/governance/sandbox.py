@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import ast
+import difflib
 import fnmatch
+import io
 import json
 import os
 import pathlib
 import re
-from typing import Any, Dict, List, Optional, Set, Tuple
+import subprocess
+import tempfile
+import tokenize
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from redrsi_serve.engine_taxonomy import SGLANG_ALL_HOT_KEYS
 from redrsi_serve.governance.contracts import PatchRequest
@@ -596,6 +601,243 @@ def introspect_model_and_engine(
 
 
 # ---------------------------------------------------------------------------
+# Source-only patch quality gate. Public API: init_code_check and check_code.
+# Python uses the standard library. For C/C++ and CUDA install "pip install
+# lizard" in the controller environment. No compiler or engine imports needed.
+# ---------------------------------------------------------------------------
+
+_DEFAULT_LIMITS = {
+    "files_changed": 3,
+    "churn": 200,
+    "net_growth": 100,
+    "functions_changed": 5,
+    "new_functions": 3,
+    "complexity_increase": 5,
+    "new_function_complexity": 15,
+    "new_function_nloc": 100,
+    "token_increase": 300,
+    "new_function_parameters": 8,
+}
+_limits = _DEFAULT_LIMITS
+
+
+def init_code_check(thresholds: Optional[Dict[str, int]] = None) -> None:
+    """Set inclusive ceilings for subsequent file checks and CPU preflights.
+
+    Supply a subset of _DEFAULT_LIMITS, e.g. {"churn": 80, "new_functions": 0}.
+    Omitted keys return to their defaults. Call without arguments to reset.
+    Validate before publishing a new mapping so concurrent evaluators always
+    see one complete configuration and a bad update leaves the last one intact.
+    """
+    global _limits
+    if thresholds is not None and not isinstance(thresholds, dict):
+        raise TypeError("thresholds must be a dictionary of metric names to integer limits")
+    updated = _DEFAULT_LIMITS.copy()
+    for key, limit in (thresholds or {}).items():
+        if key not in updated or type(limit) is not int or limit < 0:
+            raise ValueError(f"Unknown metric or invalid nonnegative integer limit: {key}={limit!r}")
+        updated[key] = limit
+    _limits = updated
+
+
+class _Function(NamedTuple):
+    """Source span and structural counters for comparing one function across revisions."""
+
+    text: str
+    complexity: int
+    tokens: int
+    nloc: int
+    parameters: int
+
+
+def _python_functions(source: str) -> Dict[str, _Function]:
+    """Measure Python functions by lexical scope, including methods and async defs.
+
+    Count one path plus branches, loop decisions, exception handlers, Boolean
+    short-circuits and comprehension clauses. A nested definition is measured
+    separately. Token and line counts exclude whitespace and comments.
+    """
+    tree = ast.parse(source)
+    lines = source.splitlines(keepends=True)
+    tokens = [0] * (len(lines) + 1)
+    for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+        if tok.type not in (tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE, tokenize.INDENT,
+                            tokenize.DEDENT, tokenize.ENDMARKER):
+            tokens[tok.start[0]] += 1
+
+    functions = {}
+    scopes = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+    pending = [("", tree)]
+    occurrences = {}
+    while pending:
+        name, scope = pending.pop()
+        complexity = 1
+        nodes = list(ast.iter_child_nodes(scope))
+        while nodes:
+            node = nodes.pop()
+            if isinstance(node, scopes):
+                # Preserve repeated definitions such as property accessors and
+                # typing overloads instead of allowing one to hide another.
+                key = f"{name}.{node.name}"
+                occurrences[key] = occurrences.get(key, 0) + 1
+                pending.append((f"{key}#{occurrences[key]}", node))
+                continue
+            if isinstance(node, (ast.If, ast.IfExp, ast.For, ast.AsyncFor, ast.While, ast.ExceptHandler)):
+                complexity += 1
+            elif isinstance(node, ast.BoolOp):
+                complexity += len(node.values) - 1
+            elif isinstance(node, ast.comprehension):
+                complexity += 1 + len(node.ifs)
+            elif isinstance(node, getattr(ast, "match_case", ())):
+                complexity += 1
+            nodes.extend(ast.iter_child_nodes(node))
+        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            args = scope.args
+            params = len(args.posonlyargs) + len(args.args) + len(args.kwonlyargs)
+            params += int(args.vararg is not None) + int(args.kwarg is not None)
+            start = min([scope.lineno] + [d.lineno for d in scope.decorator_list]) - 1
+            end = scope.end_lineno
+            counts = tokens[start + 1:end + 1]
+            functions[name] = _Function("".join(lines[start:end]), complexity, sum(counts),
+                                        sum(bool(n) for n in counts), params)
+    return functions
+
+
+def _functions(path: str, source: str) -> Dict[str, _Function]:
+    """Extract comparable function records without executing candidate code.
+
+    Lizard's C++ reader also handles ordinary CUDA/HIP kernels. Use the full
+    signature to distinguish overloads. Unsupported files still count toward
+    all file and line budgets. Never silently skip a missing native analyzer.
+    """
+    suffix = pathlib.Path(path).suffix.lower()
+    if suffix in (".py", ".pyi"):
+        return _python_functions(source)
+    if suffix not in (".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".cu", ".cuh", ".hip"):
+        return {}
+    try:
+        import lizard
+    except ImportError as exc:
+        raise ValueError("Native source checks require 'python -m pip install lizard'") from exc
+    lines = source.splitlines(keepends=True)
+    functions = {}
+    for fn in lizard.analyze_file.analyze_source_code("source.cpp", source).function_list:
+        name = fn.long_name
+        while name in functions:
+            name += "#"
+        functions[name] = _Function("".join(lines[fn.start_line - 1:fn.end_line]),
+                                    fn.cyclomatic_complexity, fn.token_count, fn.nloc, fn.parameter_count)
+    return functions
+
+
+def _measure_changes(changes: Dict[str, Tuple[str, str]]) -> Dict[str, Any]:
+    """Score final before/after pairs against one immutable snapshot of the limits.
+
+    Count each changed, added or deleted function once. Use per-function maxima
+    so simplification elsewhere cannot offset a local regression. New functions
+    have their own complexity cap and start with a zero token baseline.
+    """
+    limits = _limits
+    values = dict.fromkeys(limits, 0)
+    for path, (before, after) in changes.items():
+        if before == after:
+            continue
+        values["files_changed"] += 1
+        old_lines, new_lines = before.splitlines(True), after.splitlines(True)
+        values["net_growth"] += len(new_lines) - len(old_lines)
+        # Drop identical edges first. Repeated lines in large generated files
+        # otherwise make even a one-line edit expensive for SequenceMatcher.
+        start = 0
+        while start < min(len(old_lines), len(new_lines)) and old_lines[start] == new_lines[start]:
+            start += 1
+        while min(len(old_lines), len(new_lines)) > start and old_lines[-1] == new_lines[-1]:
+            old_lines.pop()
+            new_lines.pop()
+        diff = difflib.SequenceMatcher(None, old_lines[start:], new_lines[start:], autojunk=False)
+        values["churn"] += sum((j - i) + (m - k) for op, i, j, k, m in diff.get_opcodes() if op != "equal")
+        old, new = _functions(path, before), _functions(path, after)
+        for name in old.keys() | new.keys():
+            prev, curr = old.get(name), new.get(name)
+            if prev == curr:
+                continue
+            values["functions_changed"] += 1
+            if curr is None:
+                continue
+            values["token_increase"] = max(values["token_increase"], curr.tokens - (prev.tokens if prev else 0))
+            if prev is None:
+                values["new_functions"] += 1
+                values["new_function_complexity"] = max(values["new_function_complexity"], curr.complexity)
+                values["new_function_nloc"] = max(values["new_function_nloc"], curr.nloc)
+                values["new_function_parameters"] = max(values["new_function_parameters"], curr.parameters)
+            else:
+                values["complexity_increase"] = max(values["complexity_increase"], curr.complexity - prev.complexity)
+    metrics = {key: {"value": values[key], "threshold": limit, "passed": values[key] <= limit}
+               for key, limit in limits.items()}
+    return {"passed": all(item["passed"] for item in metrics.values()), "metrics": metrics}
+
+
+def _patch_sources(patch: bytes, root: pathlib.Path) -> Dict[str, Tuple[str, str]]:
+    """Materialize a unified diff in scratch space, never in the source tree.
+
+    Git validates hunk context against copies of just the affected files. Accept
+    Git's a/ and b/ prefixes or plain relative paths. Reject binary, link and
+    rename patches rather than risk measuring only part of a change.
+    """
+    root = root.resolve(strict=True)
+    if not root.is_dir() or not patch.strip():
+        raise ValueError("A nonempty patch and source directory are required")
+    if re.search(rb"^(?:rename |copy |(?:new file |deleted file |old |new )mode (?:120000|160000))", patch, re.M):
+        raise ValueError("Renames, copies, symlinks and submodules are unsupported")
+    strip = "-p1" if re.search(rb"^(?:diff --git |--- (?:a/[^\n]*|/dev/null)\n\+\+\+ (?:b/|/dev/null))", patch, re.M) else "-p0"
+    with tempfile.TemporaryDirectory() as tmp:
+        work = pathlib.Path(tmp)
+        command = ["git", "apply", strip, "--whitespace=nowarn"]
+        stats = subprocess.run(command + ["--numstat", "-z"], cwd=work, input=patch,
+                               capture_output=True, check=True).stdout
+        originals = {}
+        for row in stats.rstrip(b"\0").split(b"\0"):
+            added, deleted, raw = row.split(b"\t", 2)
+            rel = raw.decode("utf-8")
+            if not added.isdigit() or not deleted.isdigit():
+                raise ValueError("Binary patches are unsupported")
+            path = pathlib.Path(rel)
+            if path.anchor or ".." in path.parts or ".git" in path.parts or "\\" in rel or ":" in rel:
+                raise ValueError(f"Invalid patch path: {rel}")
+            src = root / path
+            if src.resolve() != src or (src.exists() and not src.is_file()):
+                raise ValueError(f"Expected a regular source file: {rel}")
+            target = work / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            originals[rel] = src.read_text(encoding="utf-8") if src.exists() else ""
+            if src.exists():
+                target.write_bytes(originals[rel].encode("utf-8"))
+        subprocess.run(command, cwd=work, input=patch, capture_output=True, check=True)
+        changes = {}
+        for rel, old in originals.items():
+            target = work / rel
+            if target.is_symlink():
+                raise ValueError(f"Patch created a symlink: {rel}")
+            changes[rel] = (old, target.read_text(encoding="utf-8") if target.exists() else "")
+        return changes
+
+
+def check_code(patch_file: os.PathLike, source_dir: os.PathLike) -> Dict[str, Any]:
+    """Check a UTF-8 unified patch against its unmodified source directory.
+
+    Return {"passed": bool, "metrics": {name: {"value": int, "threshold": int,
+    "passed": bool}}}. Invalid inputs or unavailable tools fail closed with an
+    error and no fabricated measurements. No Git repository is required.
+    """
+    try:
+        patch = pathlib.Path(patch_file).read_bytes().replace(b"\r\n", b"\n")
+        return _measure_changes(_patch_sources(patch, pathlib.Path(source_dir)))
+    except subprocess.CalledProcessError as exc:
+        return {"passed": False, "metrics": {}, "error": exc.stderr.decode("utf-8", "replace").strip()}
+    except Exception as exc:
+        return {"passed": False, "metrics": {}, "error": str(exc)}
+
+
+# ---------------------------------------------------------------------------
 # Zero-Trust Role Write-ACL, Dynamic CLI Schema & Multi-Edit AST Fence
 # ---------------------------------------------------------------------------
 
@@ -734,7 +976,7 @@ def verify_role_write_acl_and_hygiene(
                 {},
             )
 
-    if not edits:
+    if not edits and req.cuda_extension is None:
         return True, "ok", {}
 
     # 3. Apply arbitrary-count multi-location / multi-file edits atomically in memory
@@ -850,5 +1092,23 @@ def verify_role_write_acl_and_hygiene(
                     {},
                 )
 
+    # Evaluation gate: inspect the exact sources assembled by the ACL verifier
+    # before native compilation, dispatch or any experiment. The scheduler
+    # repeats this preflight at rebase, so a queued patch cannot reuse a stale
+    # pass. Keep synthetic extension inputs out of the engine write set.
+    changes = {path: (orig_sources[path], src) for path, src in working_sources.items()}
+    if req.cuda_extension is not None:
+        ext = req.cuda_extension
+        for suffix, source in (("cpp", ext.cpp_source), ("cu", ext.cuda_source)):
+            if source:
+                changes[f"<extension>/{ext.ext_name}.{suffix}"] = ("", source)
+    try:
+        report = _measure_changes(changes)
+    except Exception as exc:
+        return False, f"Code check failed: {exc}", {}
+    if not report["passed"]:
+        failures = [f"{name}={metric['value']} > {metric['threshold']}"
+                    for name, metric in report["metrics"].items() if not metric["passed"]]
+        return False, "Code check rejected: " + ", ".join(failures), {}
     return True, "ok", working_sources
 
