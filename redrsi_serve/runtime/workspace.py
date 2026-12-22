@@ -593,8 +593,8 @@ class EngineWorkspaceMixin:
                 }
                 for index, window in enumerate((m1, m2, m3), 1):
                     check = instrument_self_check(window, expected)
-                    if not check["ok"]:
-                        raise ValueError(f"INVALID baseline window {index}: " + "; ".join(check["reasons"]))
+                    if check["decision"]:
+                        raise ValueError(f"{check['decision']} baseline window {index}: " + "; ".join(check["reasons"]))
                 import statistics as _stats
                 def _med3(key):
                     vals = [m.get(key) for m in (m1, m2, m3)]

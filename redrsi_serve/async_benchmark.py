@@ -22,6 +22,29 @@ import time
 from typing import Any, AsyncIterator, Counter, Dict, List, Optional, Sequence, Tuple
 
 
+class InferenceHTTPError(RuntimeError):
+    """Preserve the response code even when the server sends no JSON body."""
+
+    def __init__(self, status: int):
+        super().__init__(f"Inference HTTP status {status}")
+        self.status = status
+
+
+def _failure_fields(exc: Exception) -> Dict[str, Any]:
+    # Preserve provenance at the transport boundary. A local deadline on its own
+    # cannot distinguish an overloaded model server from a stalled connection.
+    fields = {"error": f"{type(exc).__name__}: {exc}", "error_type": type(exc).__name__}
+    if isinstance(exc, InferenceHTTPError):
+        fields.update(http_status=exc.status, error_type=f"HTTP_{exc.status}")
+    elif isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        fields["error_type"] = "timeout_unattributed"
+    elif isinstance(exc, (OSError, asyncio.IncompleteReadError, asyncio.LimitOverrunError)):
+        fields["error_type"] = "transport_error"
+    elif isinstance(exc, (ValueError, IndexError, TypeError, KeyError)):
+        fields["error_type"] = "protocol_error"
+    return fields
+
+
 async def _read_chunked_body(reader: asyncio.StreamReader) -> bytes:
     chunks: List[bytes] = []
     while True:
@@ -43,7 +66,7 @@ async def _iter_body_chunks(reader: asyncio.StreamReader, fields: Dict[str, str]
         while True:
             size_line = await reader.readline()
             if not size_line:
-                return
+                raise asyncio.IncompleteReadError(b"", None)
             raw_size = size_line.split(b";", 1)[0].strip()
             size = int(raw_size, 16) if raw_size else 0
             if not size:
@@ -61,7 +84,7 @@ async def _iter_body_chunks(reader: asyncio.StreamReader, fields: Dict[str, str]
         while remaining > 0:
             chunk = await reader.read(min(65536, remaining))
             if not chunk:
-                return
+                raise asyncio.IncompleteReadError(b"", remaining)
             remaining -= len(chunk)
             yield chunk
         return
@@ -106,6 +129,8 @@ async def post_json(
                 for key, value in [line.split(":", 1)]
             }
 
+            if not 200 <= status < 300:
+                raise InferenceHTTPError(status)
             if "chunked" in fields.get("transfer-encoding", ""):
                 response = await _read_chunked_body(reader)
             elif "content-length" in fields:
@@ -113,8 +138,6 @@ async def post_json(
             else:
                 response = await reader.read()
 
-            if not 200 <= status < 300:
-                raise RuntimeError(f"Inference HTTP status {status}")
             return json.loads(response)
         finally:
             writer.close()
@@ -167,7 +190,7 @@ async def post_json_stream(
             is_sse = "text/event-stream" in content_type
 
             if not 200 <= status < 300:
-                raise RuntimeError(f"Inference HTTP status {status}")
+                raise InferenceHTTPError(status)
 
             events: List[Tuple[float, Any]] = []
             if is_sse:
@@ -187,7 +210,7 @@ async def post_json_stream(
                             events.append((now, json.loads(data)))
                         except ValueError:
                             # A malformed SSE frame is a protocol error for this request.
-                            raise RuntimeError("Malformed SSE JSON frame")
+                            raise ValueError("Malformed SSE JSON frame")
                 return events, None
 
             raw = b""
@@ -540,9 +563,10 @@ async def run_requests(
                         "sse": False,
                     }
                 tokens = int(evidence.get("tokens") or 0)
-                if tokens != req_out_len:
-                    errors["incomplete_output"] += 1
                 ok = tokens == req_out_len
+                if not ok:
+                    evidence["error_type"] = "incomplete_output"
+                    errors["incomplete_output"] += 1
                 sample = {
                     "index": index,
                     "ok": ok,
@@ -558,12 +582,13 @@ async def run_requests(
                 request_samples[index] = sample
                 return tokens, sample["e2e_ms"], ok
             except Exception as exc:
-                errors[type(exc).__name__] += 1
+                failure = _failure_fields(exc)
+                errors[failure["error_type"]] += 1
                 e2e = (time.perf_counter() - started) * 1000.0
                 request_samples[index] = {
                     "index": index, "ok": False, "tokens": 0, "ttft_ms": None,
                     "e2e_ms": e2e, "avg_tpot_ms": None, "avg_itl_ms": None,
-                    "itl_p99_ms": None, "error": f"{type(exc).__name__}: {exc}",
+                    "itl_p99_ms": None, **failure,
                     "send_lag_ms": 0.0, "queue_wait_ms": 0.0,
                     "cache_salt": cache_salt, "input_sha256": input_hashes[index],
                 }
@@ -647,6 +672,8 @@ async def run_open_loop_requests(
                                 itl_reason="server returned a non-streaming JSON response")
             tokens = int(evidence.get("tokens") or 0)
             ok = tokens == req_out_len
+            if not ok:
+                evidence["error_type"] = "incomplete_output"
             samples[index] = {
                 "index": index, "ok": ok, "tokens": tokens,
                 "plan_ts": plan_ts, "send_ts": send_ts, "end_ts": ended,
@@ -665,7 +692,7 @@ async def run_open_loop_requests(
                 "e2e_ms": round((ended - plan_ts) * 1000.0, 4), "avg_tpot_ms": None,
                 "avg_itl_ms": None, "itl_p99_ms": None, "itl_ms": [],
                 "send_lag_ms": round(send_lag_ms, 4), "queue_wait_ms": round(send_lag_ms, 4),
-                "error": f"{type(exc).__name__}: {exc}", "plan_ts": plan_ts,
+                **_failure_fields(exc), "plan_ts": plan_ts,
                 "send_ts": send_ts, "end_ts": ended,
                 "cache_salt": cache_salt,
                 "input_sha256": input_hashes[index],
@@ -675,10 +702,8 @@ async def run_open_loop_requests(
     base_ts = time.perf_counter() + max(0.0, lead_in_sec)
     dispatcher = asyncio.create_task(_dispatch_open_loop(inputs, base_ts, spacing, plan_times, _send))
     await dispatcher
-    if count:
-        # Wait for all in-flight scheduled requests to drain.
-        while len(completions) < count:
-            await asyncio.sleep(0.01)
+    # The dispatcher has already joined all tasks. A dropped sample must reach
+    # the evidence check rather than waiting forever for an impossible completion.
     all_samples = [s for s in samples if s is not None]
     drain_end = max(completions) if completions else base_ts
     elapsed = max(1e-6, drain_end - base_ts)
@@ -689,8 +714,7 @@ async def run_open_loop_requests(
     error_types: Counter[str] = collections.Counter()
     for s in all_samples:
         if not s.get("ok"):
-            err = str(s.get("error") or "incomplete_output")
-            error_types[err.split(":")[0][:48]] += 1
+            error_types[s["error_type"]] += 1
 
     def _pct(values_: List[float], q: float) -> Optional[float]:
         if not values_:

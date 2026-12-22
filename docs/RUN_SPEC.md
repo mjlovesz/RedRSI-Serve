@@ -72,10 +72,9 @@ and hot-swap transaction consume it.
 * `async_benchmark.run_open_loop_requests` implements the pre-scheduled fixed-rate arrival
   stream (TTFT from planned arrival, send lag, queue-growth slope, goodput tiers).  When a
   RunSpec declares `open_loop`, a candidate that passes the watermark + independent
-  confirmation is also qualified in an open-arrival window (last `sample_counts`, at
-  `initial_qps`): request errors, a watermark violation, `queue_growth_rps >
-  max_queue_growth_rps` or a window shorter than `min_duration_s` reject the candidate.  The
-  evidence is recorded under `eval_telemetry.open_loop_qualification`.
+  confirmation is also qualified in an open-arrival window (last sample count, at
+  initial_qps). Its measured request count and errors are recorded separately. Queue
+  growth over the configured maximum rejects the candidate. See the evidence rules below.
 
 ### v1.1.1 acceptance and recovery
 
@@ -93,6 +92,25 @@ and hot-swap transaction consume it.
   with git show, or use git worktree add --detach <new-dir> <git_ref> in the engine repo
   to recover the source and both orsi_accepted_*.json launch snapshots.
 * Offline regression suite from the repository root: python -m unittest discover -s checks -v
+
+### v1.1.2 request failures and evidence
+
+* A measured HTTP 408, 429 or 5xx from the tested endpoint with intact request
+  accounting fails the service gate. The trial is MEASURED / REJECT, increments
+  no-adopt once and does not consume the INVALID retry budget. A refusal can
+  have zero output and no model timestamps. No percentile over partial successes is reported.
+* Transport resets, protocol errors, inconsistent counters, missing inputs,
+  corrupted timing or incomplete success evidence are INVALID. A client-only
+  timeout, ambiguous HTTP response or incomplete generation is ISOLATE until
+  attribution. The isolated ledger holds the fingerprint across resume in this
+  working point. Other candidates can proceed. Neither outcome trains negative
+  expert feedback. Confirmed candidate build or quality failures remain ERROR.
+* The same precedence applies across repeats. Invalid evidence takes priority,
+  then unresolved attribution, then confirmed service failures. The trial records
+  the affected window and phase, requests, errors, error types, sample paths,
+  and separate block totals. Open-loop failures use the actual arrival schedule.
+* The original workload and promotion rules still apply. Baseline calibration
+  requires clean full windows and a failed incumbent retest still blocks promotion.
 ## Stage exit
 
 `<run-dir>/stage_report.json` (Appendix A.4) is written when the controller exits.  When a

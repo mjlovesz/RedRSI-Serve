@@ -967,6 +967,14 @@ class ParallelNestedWorkflowRunner:
             # =================================================================
             # STEP 6/6: DECIDE & PERSIST SHARED TASK NOTES
             # =================================================================
+            # These outcomes carry no negative evidence about the candidate.
+            if getattr(rec, "status", "") in ("INVALID", "ISOLATE") or getattr(rec, "decision", "") == "TIER_BEST":
+                label = rec.decision or rec.status
+                detail = rec.reject_reason or f"Saved independent tier result {rec.git_commit}"
+                self.last_feedback = f"STEP 6 {label} #{rec.seq_id}: {detail}"
+                self.board.update_agent_status(self.agent_id, self.role, "6/6_" + label.lower(),
+                                               detail[:90], req.target_scope)
+                return
             tel_str = json.dumps(rec.eval_telemetry, ensure_ascii=False) if rec.eval_telemetry else "{}"
             fleet_str = f" | Fleet autoscaling: {fleet_notes}" if fleet_notes else ""
             is_transient_rej = (not rec.accepted) and any(

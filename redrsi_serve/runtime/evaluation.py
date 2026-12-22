@@ -614,6 +614,7 @@ class EngineEvaluationMixin:
             "median_of": [round(dt * 1000.0, 2)],
             "error_rate": errs / max(1, len(rows)),
             "errors":errs,
+            "error_types": dict(client_info.get("error_types") or {}),
             "requests":len(rows),
             "client_telemetry":client_info,
             "window_start_ts":started_ts,"window_end_ts":finished_ts,

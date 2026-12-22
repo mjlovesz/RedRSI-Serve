@@ -105,6 +105,7 @@ class SharedOptimizationBoard:
         self.gates: Optional[Dict[str, Any]] = None
         self.operating_point: Optional[Dict[str, Any]] = None
         self.stage_report: Optional[Dict[str, Any]] = None
+        self.isolated_ledger: List[AttemptRecord] = []
         self.invalid_ledger: List[AttemptRecord] = []
         self.invalid_retries: Dict[str, int] = {}
         self.tier_win_ledger: List[AttemptRecord] = []
@@ -192,6 +193,11 @@ class SharedOptimizationBoard:
             self.invalid_retries = {str(k): int(v) for k, v in (d.get("invalid_retries") or {}).items()}
             self.reserve_ledger = [AttemptRecord(**x) for x in (d.get("reserve_ledger") or [])]
             self.reserve_count = int(d.get("reserve_count") or len(self.reserve_ledger))
+            self.isolated_ledger = [AttemptRecord(**x) for x in (d.get("isolated_ledger") or [])]
+            for item in self.isolated_ledger:
+                self._seen_fingerprints[item.fingerprint] = f"pending diagnosis in #{item.seq_id}"
+            for item in self.isolated_ledger + self.invalid_ledger + self.reserve_ledger:
+                self._seq = max(self._seq, item.seq_id)
             self.error_count = int(d.get("error_count") or 0)
             self.drift_pct_record = list(d.get("drift_pct_record") or [])
             self.drift_alarm = bool(d.get("drift_alarm"))
@@ -544,6 +550,14 @@ class SharedOptimizationBoard:
         trial_record: Optional[Dict[str, Any]] = None,
     ) -> AttemptRecord:
         with self._lock:
+            # Keep manual replay and the scheduler on the same instrumentation ledger.
+            status = trial_status or (eval_telemetry or {}).get("trial_status")
+            if status == "INVALID":
+                tel = dict(eval_telemetry or {})
+                if trial_record is not None:
+                    tel["trial_record"] = trial_record
+                return self.record_invalid_attempt(req, apply_mode=apply_mode, reject_reason=reject_reason,
+                                                   eval_telemetry=tel, gpu_eval_sec=gpu_eval_sec)
             self._seq += 1
             before_ms = self.current_best_ms
             before_tok = self.current_best_tok_s
@@ -612,7 +626,7 @@ class SharedOptimizationBoard:
                     and any(tok in rec.reject_reason for tok in ("Connection refused", "timed out"))
                 )
             )
-            if not is_transient:
+            if not is_transient and resolved_status != "ISOLATE":
                 ag_info["submissions"] = int(ag_info.get("submissions") or 0) + 1
                 if apply_mode != "precheck_reject":
                     ag_info["gpu_evals"] = int(ag_info.get("gpu_evals") or 0) + 1
@@ -673,6 +687,11 @@ class SharedOptimizationBoard:
                 ag_info["tier_wins"] = int(ag_info.get("tier_wins") or 0) + 1
                 ag_info["consecutive_rejects"] = 0
                 self.consecutive_gpu_no_gain = 0
+            elif resolved_status == "ISOLATE":
+                # Hold this fingerprint for diagnosis without penalizing the expert,
+                # spending an INVALID retry, or blocking unrelated work.
+                self.isolated_ledger.append(rec)
+                self._seen_fingerprints[fp] = f"pending diagnosis in #{rec.seq_id}"
             elif reserve:
                 self.reserve_ledger.append(rec)
                 self.reserve_count += 1
@@ -1047,6 +1066,8 @@ class SharedOptimizationBoard:
                 "operating_point": self.operating_point,
                 "watermark": self.operating_point_summary() if self.operating_point is not None else None,
                 "stage_report": self.stage_report,
+                "isolated_count": len(self.isolated_ledger),
+                "isolated_ledger": [dataclasses.asdict(a) for a in self.isolated_ledger],
                 "invalid_count": len(self.invalid_ledger),
                 "invalid_ledger": [dataclasses.asdict(a) for a in self.invalid_ledger[-30:]],
                 "invalid_retries": dict(self.invalid_retries),

@@ -14,6 +14,7 @@ The objects are persisted as plain JSON dicts on ``SharedOptimizationBoard``.
 from __future__ import annotations
 
 import copy
+from collections import Counter
 import hashlib
 import json
 import math
@@ -837,6 +838,12 @@ def combine_repeat_measurements(windows: Sequence[Dict[str, Any]]) -> Dict[str, 
                     mid = len(vals) // 2
                     merged[tier_name] = (vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2.0)
             out[key] = merged
+    # Never publish a percentile or score obtained from only the successful repeats.
+    if any(w.get("errors") or w.get("error_rate") for w in windows):
+        for key in ("p50_ttft_ms", "avg_tpot_ms", "p95_ttft_ms", "p95_tpot_ms",
+                    "e2e_p95_ms", "tier_goodput", "tier_pass_count", "tier_pass_rate"):
+            out[key] = None
+        out["stream_metrics_available"] = False
     out["n_repeats"] = len(windows)
     out["median_of"] = [w.get("latency_ms") for w in windows]
     out["window_drains_ms"] = [w.get("latency_ms") for w in windows]
@@ -1024,13 +1031,37 @@ def evaluate_watermark_decision(
     return result
 
 
-def instrument_self_check(measurement: Dict[str, Any], operating_point: Dict[str, Any]) -> Dict[str, Any]:
-    """Pre-gate instrument assertions (§4.4.6).
+def _failure_kind(row: Dict[str, Any]) -> Tuple[str, str]:
+    """Use typed transport evidence. A bare client deadline has no proven cause."""
+    status = row.get("http_status")
+    kind = row.get("error_type") or "unattributed"
+    if not isinstance(kind, str):
+        return "invalid_error_type", "INVALID"
+    if status is not None:
+        if type(status) is not int or not 100 <= status <= 599 or 200 <= status < 300:
+            return kind, "INVALID"
+        if kind not in ("unattributed", f"HTTP_{status}"):
+            return kind, "INVALID"
+        kind = f"HTTP_{status}"
+        if status in (408, 429) or 500 <= status < 600:
+            return kind, "REJECT"
+    if kind in ("transport_error", "protocol_error", "ConnectionResetError",
+                "ConnectionRefusedError", "IncompleteReadError", "JSONDecodeError"):
+        return kind, "INVALID"
+    return kind, "ISOLATE"
 
-    Catches wrong request counts, a denominator mismatch, missing streaming evidence,
-    reordered/changed inputs, cache reuse and impossible per-request timelines before any
-    ADOPT/REJECT decision is attempted.
+
+def instrument_self_check(measurement: Dict[str, Any], operating_point: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate the denominator and raw evidence independently of service feasibility.
+
+    A complete refusal has no token timestamps. Validate successful rows as strictly
+    as in a clean window, even if another request in this window was refused.
     """
+    def result(decision, reasons, types=None):
+        valid = None if decision == "ISOLATE" else decision != "INVALID"
+        return {"ok": valid is True, "evidence_valid": valid, "decision": decision,
+                "service_failure": decision == "REJECT", "reasons": reasons,
+                "error_types": dict(types or {})}
     reasons: List[str] = []
     n = operating_point.get("requests")
     width = operating_point.get("expected_serving_width") or operating_point.get("serving_width")
@@ -1038,27 +1069,43 @@ def instrument_self_check(measurement: Dict[str, Any], operating_point: Dict[str
         reasons.append("missing or mismatched request count")
     if not _is_number(width) or width < 1 or measurement.get("serving_width") != width:
         reasons.append("missing or mismatched serving_width")
-    for key in ("errors", "error_rate"):
-        if not _is_number(measurement.get(key)) or measurement[key] != 0:
-            reasons.append(f"missing or nonzero {key}")
-    for key in ("latency_ms", "output_tok_s"):
-        if not _is_number(measurement.get(key)) or measurement[key] <= 0:
-            reasons.append(f"missing or invalid {key}")
-    if measurement.get("stream_metrics_available") is not True:
-        reasons.append(measurement.get("stream_metrics_reason") or "incomplete streaming evidence")
     effective = operating_point.get("effective_slo") or {}
-    if effective and not compute_watermark(measurement, effective)["available"]:
-        reasons.append("missing contract metrics")
-    for name in (effective.get("tiers") or {}):
-        scores = measurement.get("tier_goodput")
-        if not isinstance(scores, dict) or not _is_number(scores.get(name)) or scores[name] < 0:
-            reasons.append(f"invalid Goodput for {name}")
+    elapsed = measurement.get("elapsed_s")
+    latency = measurement.get("latency_ms")
+    if not _is_number(latency) or latency <= 0:
+        reasons.append("missing or invalid latency_ms")
+    if effective.get("tiers") or elapsed is not None:
+        if not _is_number(elapsed) or elapsed <= 0 or round(elapsed * 1000, 2) != latency:
+            reasons.append("missing or inconsistent window duration")
 
     # Closed-loop stores rows in client_telemetry, open-loop returns them at the top level.
     telemetry = measurement.get("client_telemetry", measurement)
     rows = telemetry.get("request_samples") if isinstance(telemetry, dict) else None
     if not isinstance(rows, list) or not rows or len(rows) != n or not all(isinstance(r, dict) for r in rows):
-        return {"ok": False, "reasons": reasons + ["missing or incomplete per-request evidence"]}
+        return result("INVALID", reasons + ["missing or incomplete per-request evidence"])
+    failures = [row for row in rows if row.get("ok") is False]
+    count = len(failures)
+    rate = measurement.get("error_rate")
+    if type(measurement.get("errors")) is not int or measurement["errors"] != count:
+        reasons.append("errors disagrees with failed request count")
+    if not _is_number(rate) or not 0 <= rate <= 1 or not math.isclose(rate, count / len(rows), abs_tol=1e-9):
+        reasons.append("error_rate disagrees with failed request count")
+    if telemetry.get("dispatched_requests", n) != n:
+        reasons.append("dispatch count differs from frozen denominator")
+    output = measurement.get("output_tok_s")
+    if not _is_number(output) or output < 0 or (output == 0 and count < len(rows)):
+        reasons.append("missing or invalid output_tok_s")
+    kinds = [_failure_kind(row) for row in failures]
+    types = Counter(kind for kind, _ in kinds)
+    actions = {action for _, action in kinds}
+    for source in (measurement, telemetry):
+        reported = source.get("error_types", {})
+        if (not isinstance(reported, dict) or any(type(v) is not int or v <= 0 for v in reported.values())
+                or ("error_types" in source and reported != dict(types))):
+            reasons.append("error_types disagrees with failed request rows")
+            break
+    if "INVALID" in actions:
+        reasons.append("transport, protocol or malformed failure evidence")
     hashes = [row.get("input_sha256") for row in rows]
     digest = hashlib.sha256(json.dumps(hashes, separators=(",", ":")).encode()).hexdigest()
     if (any(not isinstance(h, str) or len(h) != 64 for h in hashes)
@@ -1076,8 +1123,28 @@ def instrument_self_check(measurement: Dict[str, Any], operating_point: Dict[str
         ttft, tpot, e2e = (row.get(k) for k in ("ttft_ms", "avg_tpot_ms", "e2e_ms"))
         tokens = row.get("tokens")
         salt = row.get("cache_salt")
-        if row.get("ok") is not True or row.get("index") != i:
-            issue = "failed or out-of-order request"
+        if type(row.get("index")) is not int or row["index"] != i or type(row.get("ok")) is not bool:
+            issue = "missing status or out-of-order request"
+        elif salt and (not isinstance(salt, str) or salt in salts):
+            issue = "invalid or repeated cache_salt"
+        elif not _is_number(e2e) or e2e < 0 or type(tokens) is not int or tokens < 0:
+            issue = "missing or invalid duration or output count"
+        elif row["ok"] is False:
+            # A rejected HTTP call has no model output or cache metadata. It must
+            # still retain its original row, prompt digest, index and elapsed time.
+            if row.get("http_status") is not None and (tokens or ttft is not None or tpot is not None):
+                issue = "HTTP failure conflicts with token evidence"
+            elif any(x is not None and (not _is_number(x) or x <= 0) for x in (ttft, tpot)):
+                issue = "invalid failed-request timing"
+            elif ttft is not None and ttft > e2e + 1:
+                issue = "invalid failed-request timeline"
+            elif no_cache and row.get("cached_tokens", 0) not in (None, 0):
+                issue = "cached tokens in failed request"
+            elif (row.get("prompt_tokens") is not None and operating_point.get("expected_isl") is not None
+                  and row["prompt_tokens"] != operating_point["expected_isl"]):
+                issue = "inconsistent failed-request prompt length"
+        elif row.get("error_type") or row.get("error") or row.get("http_status") is not None:
+            issue = "successful request carries error evidence"
         elif not all(_is_number(x) and x > 0 for x in (ttft, tpot, e2e)):
             issue = "missing or invalid TTFT/TPOT/e2e"
         elif type(tokens) is not int or tokens < 2 or (
@@ -1090,13 +1157,22 @@ def instrument_self_check(measurement: Dict[str, Any], operating_point: Dict[str
             issue = "inconsistent TTFT/TPOT timeline"
         elif no_cache and (row.get("cached_tokens_reported") is not True or row.get("cached_tokens") != 0):
             issue = "nonzero or unreported cached_tokens"
-        elif salt and (not isinstance(salt, str) or salt in salts):
-            issue = "invalid or repeated cache_salt"
         if issue:
             reasons.append(f"request {i}: {issue}")
             break
         if salt:
             salts.add(salt)
+    if reasons:
+        return result("INVALID", reasons, types)
+    if "ISOLATE" in actions:
+        return result("ISOLATE", ["unattributed_request_failure"], types)
+    if failures:
+        return result("REJECT", ["service_capacity_failure"], types)
+
+    if measurement.get("stream_metrics_available") is not True:
+        reasons.append(measurement.get("stream_metrics_reason") or "incomplete streaming evidence")
+    if effective and not compute_watermark(measurement, effective)["available"]:
+        reasons.append("missing contract metrics")
     if not reasons and effective:
         from redrsi_serve.async_benchmark import summarize_request_samples
         observed = summarize_request_samples(rows)
@@ -1104,27 +1180,43 @@ def instrument_self_check(measurement: Dict[str, Any], operating_point: Dict[str
             if observed[metric] != measurement.get(metric):
                 reasons.append(f"{metric} disagrees with per-request evidence")
         if effective.get("tiers"):
-            elapsed = measurement.get("elapsed_s")
-            if not _is_number(elapsed) or elapsed <= 0 or round(elapsed * 1000, 2) != measurement["latency_ms"]:
-                reasons.append("missing or inconsistent Goodput window duration")
-            else:
-                verified = compute_tier_goodput(rows, effective, elapsed)
-                for key in ("tier_goodput", "tier_pass_count"):
-                    if verified[key] != measurement.get(key):
-                        reasons.append(f"{key} disagrees with per-request evidence")
-    return {"ok": not reasons, "reasons": reasons}
+            verified = compute_tier_goodput(rows, effective, elapsed)
+            for key in ("tier_goodput", "tier_pass_count"):
+                if verified[key] != measurement.get(key):
+                    reasons.append(f"{key} disagrees with per-request evidence")
+    return result("INVALID" if reasons else None, reasons)
+
+
+def inspect_window_failures(windows: Sequence[Dict[str, Any]], op: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Check every repeat before scoring. Broken evidence outranks an otherwise credible rejection."""
+    if not windows or len(windows) != op.get("n_repeats", len(windows)):
+        return {"decision": "INVALID", "reason": "Incomplete measurement block", "qualified_tiers": [],
+                "evidence_valid": False, "service_failure": False, "feasible": False}
+    checks = [instrument_self_check(w, op) for w in windows]
+    for decision in ("INVALID", "ISOLATE", "REJECT"):
+        for index, check in enumerate(checks, 1):
+            if check["decision"] != decision:
+                continue
+            summary = [{"window": i, "requests": w.get("requests"), "errors": w.get("errors"),
+                        "error_types": c["error_types"], "samples_path": w.get("samples_path"),
+                        "decision": c["decision"], "evidence_valid": c["evidence_valid"]}
+                       for i, (w, c) in enumerate(zip(windows, checks), 1)]
+            reason = "; ".join(check["reasons"])
+            return {"decision": decision, "reason": f"window {index}: {reason}",
+                    "reason_code": check["reasons"][0], "failed_window": index,
+                    "service_failure": check["service_failure"], "evidence_valid": check["evidence_valid"],
+                    "window_evidence": summary, "error_types": check["error_types"],
+                    "feasible": False, "qualified_tiers": []}
+    return None
 
 
 def evaluate_window_block(windows: Sequence[Dict[str, Any]], op: Dict[str, Any]) -> Dict[str, Any]:
     """Check raw evidence before aggregation. Gains use medians, hard SLOs apply to every window."""
-    if not windows:
-        return {"decision": "INVALID", "reason": "Empty measurement block", "qualified_tiers": []}
-    for index, window in enumerate(windows, 1):
-        check = instrument_self_check(window, op)
-        if not check["ok"]:
-            reason = f"window {index}: " + "; ".join(check["reasons"])
-            return {"decision": "INVALID", "reason": reason, "qualified_tiers": []}
+    failure = inspect_window_failures(windows, op)
+    if failure:
+        return failure
     verdict = evaluate_watermark_decision(combine_repeat_measurements(windows), op)
+    verdict.update(evidence_valid=True, service_failure=False)
     primary = op.get("primary_tier") or "capacity"
     qualified = set()
     if verdict["decision"] == "VERIFY":
@@ -1234,6 +1326,12 @@ def build_trial_record(
         "queue_growth_rps": measurement.get("queue_growth_rps"),
         "send_lag_ms": measurement.get("send_lag_ms"),
         "drain_tail_ms": measurement.get("drain_tail_ms"),
+        "requests": measurement.get("requests"),
+        "errors": measurement.get("errors"),
+        "error_rate": measurement.get("error_rate"),
+        "error_types": dict(measurement.get("error_types") or {}),
+        "evidence_valid": status == "MEASURED" if status != "ISOLATE" else None,
+        "service_failure": False,
         "error_count": measurement.get("errors"),
         "cached_tokens": measurement.get("cached_tokens"),
         "change_digest": change_digest,

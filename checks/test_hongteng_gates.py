@@ -52,6 +52,29 @@ def window(rate=330, tpot=11.0, inputs=INPUTS, arrival=None):
     return data
 
 
+def failed_window(*failures, inputs=INPUTS, arrival=None):
+    """Generate a full denominator including failed rows, without token timings for HTTP refusals."""
+    data = window(inputs=inputs, arrival=arrival)
+    evidence = data.get("client_telemetry", data)
+    rows = evidence["request_samples"]
+    counts = {}
+    for i, failure in enumerate(failures):
+        row = rows[i]
+        label = f"HTTP_{failure}" if isinstance(failure, int) else failure
+        counts[label] = counts.get(label, 0) + 1
+        rows[i] = dict(index=i, input_sha256=row["input_sha256"], cache_salt=str(i),
+                       ok=False, tokens=0, e2e_ms=800, ttft_ms=None, avg_tpot_ms=None,
+                       error_type=label)
+        if isinstance(failure, int):
+            rows[i]["http_status"] = failure
+    data.update(summarize_request_samples(rows))
+    data.update(compute_tier_goodput(rows, effective_slo_from_spec(SPEC), data["elapsed_s"]))
+    data.update(errors=len(failures), error_rate=len(failures) / len(rows), error_types=counts,
+                output_tok_s=sum(r["tokens"] for r in rows) / data["elapsed_s"])
+    evidence["error_types"] = counts
+    return data
+
+
 def point(baseline, spec=SPEC):
     return build_operating_point(spec, serving_width=16, baseline_measurement=baseline,
                                  watermark_mode="track", champion_commit="base")
@@ -102,6 +125,7 @@ class PolicyTests(unittest.TestCase):
 
     def test_no_median_masking(self):
         op = point(window(300))
+        op["n_repeats"] = 3
         bad = dict(window(), errors=1, error_rate=0.1)
         windows = [window(), bad, window()]
         self.assertEqual(combine_repeat_measurements(windows)["errors"], 1)
@@ -109,6 +133,73 @@ class PolicyTests(unittest.TestCase):
         windows[1] = window(330, 13)
         self.assertEqual(evaluate_window_block(windows, op)["qualified_tiers"], ["elastic"])
 
+    def test_service_refusals_are_valid_measurements(self):
+        op = point(window())
+        for status in (408, 429, 500, 503, 504):
+            with self.subTest(status=status):
+                bad = failed_window(status)
+                check = instrument_self_check(bad, op)
+                self.assertTrue(check["ok"] and check["service_failure"])
+                result = evaluate_window_block([bad], op)
+                self.assertEqual(result["decision"], "REJECT")
+                self.assertEqual(result["reason_code"], "service_capacity_failure")
+                self.assertFalse(result["feasible"] or result["qualified_tiers"])
+                self.assertIsNone(bad["p95_ttft_ms"])
+                self.assertIsNone(bad["p95_tpot_ms"])
+
+    def test_corrupt_evidence_takes_precedence_over_service_failure(self):
+        op = point(window())
+        for key, value in (("input_sha256", "a" * 64), ("cached_tokens_reported", False),
+                           ("ttft_ms", None), ("avg_tpot_ms", None), ("e2e_ms", 100)):
+            with self.subTest(key=key):
+                bad = failed_window(503)
+                bad["client_telemetry"]["request_samples"][5][key] = value
+                self.assertEqual(evaluate_window_block([bad], op)["decision"], "INVALID")
+        for change in ({"error_types": {"HTTP_429": 1}}, {"errors": 2}, {"error_rate": 0.2}):
+            bad = dict(failed_window(503), **change)
+            self.assertEqual(evaluate_window_block([bad], op)["decision"], "INVALID")
+        for kind in ("transport_error", "protocol_error"):
+            self.assertEqual(evaluate_window_block([failed_window(503, kind)], op)["decision"], "INVALID")
+        op["n_repeats"] = 3
+        self.assertEqual(evaluate_window_block([failed_window(503)], op)["decision"], "INVALID")
+        verdict = evaluate_window_block([failed_window(503), window(), failed_window("transport_error")], op)
+        self.assertEqual(verdict["decision"], "INVALID")
+        self.assertEqual(verdict["failed_window"], 3)
+
+    def test_real_http_status_parsing_in_both_collectors(self):
+        async def respond(*args, **kwargs):
+            reader = asyncio.StreamReader()
+            reader.feed_data(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+            reader.feed_eof()
+            writer = Mock()
+            writer.drain = lambda: asyncio.sleep(0)
+            writer.wait_closed = lambda: asyncio.sleep(0)
+            return reader, writer
+
+        engine = EngineEvaluationMixin()
+        engine.engine_kind, engine.model_path, engine.workload_mode = "sglang", "model", "online"
+        engine.port, engine.speed_output_len, engine.launch_cfg = 0, 2048, {}
+        engine._current_serving_width = lambda: 16
+        engine._flush_cache = lambda: None
+        engine.slo_targets = {"objective": "goodput", "effective_slo": effective_slo_from_spec(SPEC)}
+        with tempfile.TemporaryDirectory() as tmp, patch("asyncio.open_connection", new=respond):
+            engine.run_dir = pathlib.Path(tmp)
+            for measurement in (engine._run_speed_subset(INPUTS, 2), engine._run_open_loop_once(500, INPUTS)):
+                self.assertEqual(measurement["errors"], 10)
+                self.assertEqual(measurement["error_types"], {"HTTP_503": 10})
+                self.assertEqual(measurement["output_tok_s"], 0)
+                self.assertTrue(instrument_self_check(measurement, point(window()))["service_failure"])
+                self.assertIsNone(measurement["p95_tpot_ms"])
+
+    def test_transport_reset_and_timeout_at_collector(self):
+        from redrsi_serve.async_benchmark import run_requests
+        for failure, expected in ((ConnectionResetError(), "transport_error"),
+                                  (asyncio.TimeoutError(), "timeout_unattributed"),
+                                  (ValueError("broken frame"), "protocol_error")):
+            with patch("redrsi_serve.async_benchmark.post_json_stream", side_effect=failure):
+                _, _, info = asyncio.run(run_requests(INPUTS, 2, 2048, 0, "sglang"))
+                self.assertEqual(info["error_types"], {expected: len(INPUTS)})
+                self.assertFalse(info["stream_metrics_available"])
     def test_collectors_emit_valid_closed_and_open_evidence(self):
         async def fake_stream(*args, **kwargs):
             await asyncio.sleep(0.002)
@@ -206,6 +297,71 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(self.engine._run_speed_once.call_count, 1)
         self.assertEqual(self.git("rev-parse", "HEAD"), self.parent)
 
+    def test_165_requests_keep_all_five_refusals_and_charge_once(self):
+        prompts = [[1, 2, i] for i in range(165)]
+        spec = dict(SPEC, operating_point={"client_concurrency": 33, "requests": 165,
+                                           "expected_serving_width": 16})
+        self.engine.operating_point = point(window(300, inputs=prompts), spec)
+        out = self.trial(failed_window(503, 503, 429, 504, 504, inputs=prompts))
+        self.assertEqual((out["trial_status"], out["decision"]), ("MEASURED", "REJECT"))
+        self.assertEqual(self.engine._run_speed_once.call_count, 1)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.parent)
+        board = self.record(out)
+        self.assertEqual(len(board.rejected_ledger), 1)
+        self.assertEqual(board.consecutive_gpu_no_gain, 1)
+        self.assertFalse(board.invalid_ledger or board.invalid_retries or board.promotion_blocked)
+        self.assertEqual(board.agent_live["a"]["consecutive_rejects"], 1)
+        rec = json.loads((board.run_dir / "trial_records.jsonl").read_text())
+        self.assertEqual((rec["requests"], rec["errors"]), (165, 5))
+        self.assertEqual(rec["error_types"], {"HTTP_503": 2, "HTTP_429": 1, "HTTP_504": 2})
+        self.assertTrue(rec["evidence_valid"] and rec["service_failure"])
+        self.assertFalse(rec["feasible"])
+        self.assertIsNone(rec["p95_ttft_ms"])
+        self.assertIsNone(rec["tier_goodput"])
+
+    def test_repeated_confirmation_records_exact_failed_window(self):
+        self.engine.operating_point["n_repeats"] = 3
+        bad = dict(failed_window(503), samples_path="window-2.jsonl")
+        out = self.trial(window(), window(), window(), window(), bad, window())
+        self.assertEqual(out["decision"], "REJECT")
+        rec = out["eval_telemetry"]["trial_record"]
+        self.assertEqual((rec["phase"], rec["failed_window"]), ("confirmation", 2))
+        self.assertEqual((rec["requests"], rec["errors"]), (10, 1))
+        self.assertEqual((rec["block_requests"], rec["block_errors"]), (30, 1))
+        self.assertEqual(rec["samples_path"], "window-2.jsonl")
+        self.assertIsNone(rec["p95_tpot_ms"])
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.parent)
+
+    def test_unknown_timeout_is_quarantined_across_resume(self):
+        out = self.trial(window(), failed_window("timeout_unattributed"))
+        self.assertEqual(out["decision"], "ISOLATE")
+        board = self.record(out)
+        self.assertEqual(len(board.isolated_ledger), 1)
+        self.assertFalse(board.invalid_retries or board.rejected_ledger or board.invalid_ledger)
+        self.assertFalse(board.consecutive_gpu_no_gain or board.promotion_blocked)
+        self.assertEqual(board.agent_live["a"]["consecutive_rejects"], 0)
+        restored = SharedOptimizationBoard(board.run_dir, "model", "test", 16)
+        self.assertTrue(restored.restore_from_existing())
+        self.assertIn("pending diagnosis", restored.check_duplicate(self.req))
+        other = copy.deepcopy(self.req)
+        other.launch_updates["chunked_prefill_size"] = 32768
+        self.assertIsNone(restored.check_duplicate(other))
+
+    def test_network_fault_charges_only_invalid_budget(self):
+        out = self.trial(failed_window("transport_error"))
+        self.assertEqual(out["decision"], "INVALID")
+        board = self.record(out)
+        self.assertEqual(len(board.invalid_ledger), 1)
+        self.assertEqual(list(board.invalid_retries.values()), [1])
+        self.assertFalse(board.rejected_ledger or board.isolated_ledger or board.consecutive_gpu_no_gain)
+
+    def test_quality_failure_stays_error(self):
+        self.engine._run_golden_accuracy = lambda **kw: (False, "quality failed", [], b"")
+        out = self.engine.apply_verify_and_commit_or_revert(self.req, {"layer.py": "value = 2\n"}, 70000)
+        self.assertEqual((out["trial_status"], out["decision"]), ("ERROR", "ERROR"))
+        board = self.record(out)
+        self.assertEqual(board.error_count, 1)
+        self.assertFalse(board.consecutive_gpu_no_gain or board.invalid_retries)
     def test_confirm_invalid_never_commits(self):
         for change in ({"errors": 1}, {"error_rate": 0.1}, {"requests": 9},
                        {"input_order_digest": "bad"}, {"stream_metrics_available": False}):
@@ -297,6 +453,33 @@ class TransactionTests(unittest.TestCase):
                                    "sample_counts": [5, 15], "max_queue_growth_rps": 0.01}
         e.operating_point = point(window(300), e.run_spec)
 
+    def test_open_arrivals_keep_their_own_evidence_and_denominator(self):
+        self.set_open()
+        for failure, decision in ((504, "REJECT"), ("transport_error", "INVALID"),
+                                  ("timeout_unattributed", "ISOLATE")):
+            with self.subTest(failure=failure):
+                self.engine._run_open_loop_once = lambda rate, inputs: failed_window(
+                    failure, inputs=inputs, arrival=rate)
+                out = self.trial(window(), window())
+                self.assertEqual(out["decision"], decision)
+                row = out["eval_telemetry"]["trial_record"]
+                self.assertEqual((row["phase"], row["traffic_mode"]), ("open_loop", "open_loop"))
+                self.assertEqual((row["requests"], row["errors"]), (15, 1))
+                self.assertEqual(row["operating_point"]["requests"], 15)
+                self.assertEqual(row["offered_qps"], 0.2)
+                self.assertIsNone(row["p95_ttft_ms"])
+                self.assertEqual(self.git("rev-parse", "HEAD"), self.parent)
+
+    def test_open_backlog_is_measured_reject(self):
+        self.set_open()
+        self.engine._run_open_loop_once = lambda rate, inputs: dict(
+            window(inputs=inputs, arrival=rate), queue_growth_rps=0.2)
+        out = self.trial(window(), window())
+        self.assertEqual((out["trial_status"], out["decision"]), ("MEASURED", "REJECT"))
+        row = out["eval_telemetry"]["trial_record"]
+        self.assertEqual(row["reason_code"], "queue_growth")
+        self.assertEqual(row["queue_growth_rps"], 0.2)
+        self.assertTrue(row["service_failure"])
     def test_open_loop_missing_config_or_bad_evidence(self):
         self.set_open()
         e = self.engine

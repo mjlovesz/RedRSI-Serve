@@ -291,20 +291,15 @@ class CentralGPUScheduler:
                 self.board.promotion_blocked = True
                 self.board.record_drift_retest(record)
                 return
-            invalid_windows = []
-            window_wms = []
-            from redrsi_serve.run_spec import instrument_self_check
-            for w in windows:
-                wm = compute_watermark(w, op.get("effective_slo") or {}, tier=op.get("primary_tier"))
-                window_wms.append(wm)
-                check = instrument_self_check(w, op)
-                if not check["ok"]:
-                    invalid_windows.append(check["reasons"])
-            if invalid_windows:
-                record.update(verdict="invalid", reason="retest evidence invalid: " + repr(invalid_windows[:1]))
+            from redrsi_serve.run_spec import inspect_window_failures
+            failure = inspect_window_failures(windows, dict(op, n_repeats=3))
+            if failure:
+                verdict = {"INVALID": "invalid", "ISOLATE": "isolate", "REJECT": "alarm"}[failure["decision"]]
+                record.update(verdict=verdict, reason=failure["reason"], window_evidence=failure["window_evidence"])
                 self.board.promotion_blocked = True
                 self.board.record_drift_retest(record)
                 return
+            window_wms = [compute_watermark(w, op["effective_slo"], tier=op.get("primary_tier")) for w in windows]
             record["window_viols"] = [wm.get("viol") for wm in window_wms]
             from redrsi_serve.run_spec import combine_repeat_measurements
             median_window = combine_repeat_measurements(windows)
@@ -881,10 +876,12 @@ class CentralGPUScheduler:
                             decision=decision_label or None,
                             trial_record=tel.get("trial_record"),
                         )
-                    self.board._advance_drift_backstop_counter()
+                    if rec.status not in ("INVALID", "ISOLATE"):
+                        self.board._advance_drift_backstop_counter()
                     od = self.board.operating_point or {}
                     wdrains = tel.get("window_drains_ms") or []
-                    if od and len(wdrains) >= 2 and od.get("cv_run") is not None:
+                    if (rec.status not in ("INVALID", "ISOLATE") and not tel.get("service_failure")
+                            and od and len(wdrains) >= 2 and od.get("cv_run") is not None):
                         from redrsi_serve.run_spec import coefficient_of_variation_pct
                         w_cv = coefficient_of_variation_pct(wdrains)
                         if w_cv is not None and float(od.get("cv_run") or 0) > 0 and w_cv > 2.0 * float(od["cv_run"]):
@@ -899,6 +896,8 @@ class CentralGPUScheduler:
                     elif rec.decision == "TIER_BEST":
                         print(f"[RedRSI-Serve] [Trial #{rec.seq_id} TIER_BEST] "
                               f"{tel['confirmed_tiers']} saved at {tel['tier_ref']}", flush=True)
+                    elif rec.status in ("INVALID", "ISOLATE"):
+                        print(f"[RedRSI-Serve] [Trial #{rec.seq_id} {rec.status}] {rec.reject_reason[:160]}", flush=True)
                     else:
                         short_rej = str(rec.reject_reason or "").splitlines()[0][:120]
                         print(
@@ -906,7 +905,8 @@ class CentralGPUScheduler:
                             f"role={rec.role} mode={rec.apply_mode} ({rec.gpu_eval_sec:.1f}s) | {short_rej}",
                             flush=True,
                         )
-                    if self.evolver is not None and rec.status != "INVALID" and rec.decision != "TIER_BEST":
+                    if (self.evolver is not None and rec.status not in ("INVALID", "ISOLATE")
+                            and rec.decision != "TIER_BEST"):
                         try:
                             self.evolver.record_attempt_outcome(
                                 agent_id=req.agent_id,
