@@ -801,6 +801,8 @@ def cmd_prepare_engine(args: argparse.Namespace) -> int:
     env["TARGET_ENGINE_DIR"] = str(target)
     if args.source_repo:
         env["SOURCE_ENGINE_REPO"] = str(pathlib.Path(args.source_repo).resolve())
+    if getattr(args, "minimal_base", False):
+        env["REDRSI_MINIMAL_BASE"] = "1"
     env["PYTHON_BIN"] = _resolve_serving_python(args.python_bin)
     res = subprocess.run(["bash", str(installer), str(target)], env=env, check=False)
     return int(res.returncode)
@@ -971,6 +973,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_prep.add_argument("--target", default="", help="Target isolated worktree path (default: ./workspace/<backend>-hotswap)")
     p_prep.add_argument("--source-repo", default="", help="Optional local upstream git checkout to clone from instead of GitHub (offline pods auto-snapshot installed package)")
     p_prep.add_argument("--python-bin", default="", help="Optional Python interpreter path")
+    p_prep.add_argument("--minimal-base", action="store_true", help="Apply only hot-swap control hooks without pre-integrated lossless base-engine performance optimizations")
 
     p_demo = sub.add_parser("demo", help="Run 0-GPU interactive demo showcasing Bilingual Terminal TUI & Web Observatory")
     p_demo.add_argument("--runs-root", default="./runs", help="Directory where the 0-GPU demo run is written (default: ./runs)")

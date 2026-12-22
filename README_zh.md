@@ -23,6 +23,7 @@
 
 ## 🔥 最新动态
 
+- **`[2026-12-22]`** ⚡ **热更新基础引擎预加速基底升级（`v1.2`）**：全面升级 [5 大热更新基础引擎](./engines/README_zh.md)（`kunlun-sglang-hotswap` / `sglang-hotswap` / `vllm-hotswap` / `vllm-ascend-hotswap` / `ppu-sglang-hotswap`），预集成 AST 校验无损加速基底——开箱解锁昆仑芯 `P800` XPU 静态解码图、原生 C++ `kunlun_ops` GDN/Norm/MoE 桥接、BF16 XBLAS 稀疏注意力、智能 `TP×DP` 多副本拓扑及 SGLang/vLLM 调度采样快速路径（学术受控消融可加 `--minimal-baseline` 回退纯原生 `1.00×` 基线）。
 - **`[2026-12-22]`** 🧩 **国产算力生态扩容与 `v1.1` 发布**：新增昆仑芯 **`P800` XPU**（[`kunlun-sglang-hotswap`](./engines/hotswap-runtime/kunlun-sglang-hotswap/)，[#7](https://github.com/redai-studio/RedRSI-Serve/issues/7)）与平头哥 **`PPU-ZW810E`**（[`ppu-sglang-hotswap`](./engines/hotswap-runtime/ppu-sglang-hotswap/)，[#9](https://github.com/redai-studio/RedRSI-Serve/pull/9)）热更新与自动探测一等支持，并合入热更新调用计数与冷启动容错修复（[#6](https://github.com/redai-studio/RedRSI-Serve/issues/6)）。
 - **`[2026-12-15]`** 🌐 **项目展示主页与进化直播台上线**：发布中英双语 [项目主页与 8 场景进化轨迹回放台](https://redai-studio.github.io/RedRSI-Serve/?lang=zh) 及零门槛上手教程。
 - **`[2026-12-11]`** 📄 **技术报告正式上线 arXiv**：[*RedRSI-Serve: A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving*](https://arxiv.org/abs/2612.18163)。

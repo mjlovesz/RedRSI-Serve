@@ -35,6 +35,7 @@ from redrsi_serve.board import (
     compute_roofline_bounds,
     introspect_model_and_engine,
 )
+from redrsi_serve.base_optimizations import apply_base_engine_optimizations
 from redrsi_serve.diagnostics import summarize_log
 from redrsi_serve.engine_taxonomy import (
     SGLANG_TIER0_HOT_FAST_KEYS,
@@ -384,14 +385,28 @@ class EngineWorkspaceMixin:
                     ("enable_metrics", True),
                 ]
             else:
-                min_tp = self.gpu_count
+                vendor_name = str(self.accelerator_profile.get("vendor") or "")
+                init_tp = self.gpu_count
+                init_dp = 1
+                if vendor_name == "kunlun" and not self.decode_host and weight_gb > 0:
+                    valid_kl_tps = [
+                        tp for tp in sorted({1, 2, 4, 8, self.gpu_count})
+                        if tp <= self.gpu_count and self.gpu_count % tp == 0 and (not heads or heads % tp == 0)
+                    ]
+                    fit_kl_tps = [tp for tp in valid_kl_tps if weight_gb <= tp * vram_gb * 0.62]
+                    if fit_kl_tps:
+                        init_tp = fit_kl_tps[0]
+                        init_dp = max(1, self.gpu_count // init_tp)
+                min_tp = init_tp
                 init_chunk = 32768 if vram_gb >= 200.0 else (16384 if vram_gb >= 120.0 else 8192)
-                compact_bs = [b for b in (1, 2, 4, 8, 16, 32, 64) if b <= max(64, self.speed_concurrency)]
+                bs_ladder = (1, 4, 8, 16, 32, 64) if vendor_name == "kunlun" else (1, 2, 4, 8, 16, 32, 64)
+                compact_bs = [b for b in bs_ladder if b <= max(64, self.speed_concurrency)]
+                mem_frac = 0.82 if vendor_name == "kunlun" else 0.85
                 candidates = [
                     ("model_path", str(self.model_path)),
                     ("trust_remote_code", True),
-                    ("tp_size", self.gpu_count),
-                    ("mem_fraction_static", 0.85),
+                    ("tp_size", init_tp),
+                    ("mem_fraction_static", mem_frac),
                     ("weight_loader_prefetch_checkpoints", True),
                     ("cuda_graph_backend_prefill", "disabled"),
                     ("chunked_prefill_size", init_chunk),
@@ -401,17 +416,24 @@ class EngineWorkspaceMixin:
                     ("cuda_graph_bs", compact_bs),
                     ("enable_metrics", True),
                 ]
+                if init_dp > 1:
+                    candidates.append(("dp_size", init_dp))
             if is_multimodal and self.decode_host:
                 candidates.append(("language_only", True))
+            if self.accelerator_profile.get("vendor") == "kunlun":
+                candidates.append(("attention_backend", "kunlun"))
+                if not self.minimal_baseline:
+                    candidates.append(("num_continuous_decode_steps", 8))
             if self.accelerator_profile.get("vendor") in ("kunlun", "ppu"):
                 candidates.append(("sampling_backend", "pytorch"))
                 candidates.append(("disable_overlap_schedule", True))
                 candidates.append(("disable_prefill_cuda_graph", True))
             if has_linear_attn and not self.minimal_baseline:
-                candidates.extend([
-                    ("mamba_ssm_dtype", "bfloat16"),
-                    ("mamba_radix_cache_strategy", "extra_buffer"),
-                ])
+                candidates.append(("mamba_ssm_dtype", "bfloat16"))
+                if self.accelerator_profile.get("vendor") == "kunlun" and dict(candidates).get("dp_size", 1) > 1:
+                    candidates.append(("disable_radix_cache", True))
+                else:
+                    candidates.append(("mamba_radix_cache_strategy", "extra_buffer"))
             if "engram" in (json.dumps(m_cfg).lower() if m_cfg else ""):
                 candidates.append(("engram_config", '{"cpu_offload":true,"dp_shared_memory":false,"embedding_across_dp":false}'))
             moe_inter = int(t_cfg.get("moe_intermediate_size") or m_cfg.get("moe_intermediate_size") or 0)
@@ -561,6 +583,20 @@ class EngineWorkspaceMixin:
                 subprocess.run(["git", "add", "--", *sr_patch["patched_files"]], cwd=self.engine_dir, check=True, capture_output=True)
                 subprocess.run(
                     ["git", "commit", "-m", "openrsi: enable native SGLang ReqToTokenPool in-place hot scaling"],
+                    cwd=self.engine_dir,
+                    check=False,
+                    capture_output=True,
+                )
+        if not self.minimal_baseline and not getattr(self, "disable_hot_runtime", False):
+            base_opt = apply_base_engine_optimizations(
+                self.engine_dir,
+                engine_kind=self.engine_kind,
+                vendor=str(self.accelerator_profile.get("vendor") or "auto"),
+            )
+            if base_opt.get("patched_files") and (self.engine_dir / ".git").exists():
+                subprocess.run(["git", "add", "--", *base_opt["patched_files"]], cwd=self.engine_dir, check=True, capture_output=True)
+                subprocess.run(
+                    ["git", "commit", "-m", "openrsi: apply verified lossless base-engine optimizations"],
                     cwd=self.engine_dir,
                     check=False,
                     capture_output=True,
@@ -726,6 +762,20 @@ class EngineWorkspaceMixin:
                 subprocess.run(["git", "add", "--", *sr_patch["patched_files"]], cwd=self.engine_dir, check=True, capture_output=True)
                 subprocess.run(
                     ["git", "commit", "-m", "openrsi: enable native SGLang ReqToTokenPool in-place hot scaling"],
+                    cwd=self.engine_dir,
+                    check=False,
+                    capture_output=True,
+                )
+        if not self.minimal_baseline and not getattr(self, "disable_hot_runtime", False):
+            base_opt = apply_base_engine_optimizations(
+                self.engine_dir,
+                engine_kind=self.engine_kind,
+                vendor=str(self.accelerator_profile.get("vendor") or "auto"),
+            )
+            if base_opt.get("patched_files") and (self.engine_dir / ".git").exists():
+                subprocess.run(["git", "add", "--", *base_opt["patched_files"]], cwd=self.engine_dir, check=True, capture_output=True)
+                subprocess.run(
+                    ["git", "commit", "-m", "openrsi: apply verified lossless base-engine optimizations"],
                     cwd=self.engine_dir,
                     check=False,
                     capture_output=True,
