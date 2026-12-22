@@ -302,12 +302,15 @@ class ParallelNestedWorkflowRunner:
             if dead_err:
                 return False, dead_err
 
+        eng = getattr(self.scheduler, "engine", None)
+        cold_only = bool(getattr(eng, "disable_hot_runtime", False))
         ok_acl, acl_err, cand_sources = verify_role_write_acl_and_hygiene(
             req,
             self.engine_dir,
             cli_schema=self.board.cli_schema,
             weight_resident_only=self.board.weight_resident_only,
             engine_internal_only=self.board.engine_internal_only,
+            cold_only_runtime=cold_only,
         )
         if not ok_acl:
             # Attach exact verbatim snippet if search_code failed to match!
@@ -324,8 +327,7 @@ class ParallelNestedWorkflowRunner:
             classify_engine_modification,
             verify_submission_eval_tier_contract,
         )
-        eng = getattr(self.scheduler, "engine", None)
-        hot_active = bool(getattr(eng, "_hook_supported", True) or getattr(eng, "_vllm_control_enabled", False))
+        hot_active = not cold_only and bool(getattr(eng, "_hook_supported", True) or getattr(eng, "_vllm_control_enabled", False))
         cls_res = classify_engine_modification(
             req,
             self.engine_dir,
@@ -335,7 +337,7 @@ class ParallelNestedWorkflowRunner:
             hot_channel_active=hot_active,
         )
         ok_tier, tier_err = verify_submission_eval_tier_contract(
-            req, cls_res, require_explicit_declaration=False
+            req, cls_res, require_explicit_declaration=False, cold_only_runtime=cold_only
         )
         if not ok_tier:
             return False, tier_err

@@ -704,6 +704,7 @@ def verify_submission_eval_tier_contract(
     classification: PatchTierClassification,
     *,
     require_explicit_declaration: bool = False,
+    cold_only_runtime: bool = False,
 ) -> Tuple[bool, str]:
     """Verify at Agent submission time that declared `eval_mode` matches actual static engine tier.
 
@@ -728,6 +729,10 @@ def verify_submission_eval_tier_contract(
         )
 
     # Hard Firewall: Agent declared a HOT test (`hot_fast` or `hot_graph`), but static engine analysis proved it requires `cold_restart`!
+    # The operator can require a fresh process even for a hot-capable proposal.
+    # Only override the requested cost tier when the hot channel is disabled.
+    if cold_only_runtime and "hot_channel_inactive" in classification.cold_blockers:
+        return True, ""
     if decl in (TIER_HOT_FAST, TIER_HOT_GRAPH) and classification.tier == TIER_COLD_RESTART:
         blockers_txt = "; ".join(classification.cold_blockers[:3])
         return (

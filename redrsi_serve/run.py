@@ -250,6 +250,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
     init_overrides: Dict[str, Any] = json.loads(args.launch_json) if args.launch_json else {}
     src_arg = pathlib.Path(args.engine_src) if args.engine_src and args.engine_src != "auto" else pathlib.Path("auto")
     is_non_rsi_control = args.agent_mode in ("direct", "serial")
+    cold_only = is_non_rsi_control or getattr(args, "force_cold_restart", False)
     is_bare_direct = args.agent_mode == "direct"
     engine = ResidentSGLangEngine(
         run_dir=run_dir,
@@ -268,7 +269,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
         peer_hosts=getattr(args, "peer_hosts", ""),
         ssh_port=args.ssh_port,
         reference_pack=args.reference_pack,
-        resident_prefill_capacity=0 if is_non_rsi_control else args.resident_prefill_capacity,
+        resident_prefill_capacity=0 if cold_only else args.resident_prefill_capacity,
         profile_python_stacks=False if is_bare_direct else args.profile_python_stacks,
         workload_mode=args.workload_mode,
         weight_resident_only=False if is_non_rsi_control else bool(getattr(args, "weight_resident_only", False)),
@@ -276,7 +277,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
         shared_prefix_tokens=int(getattr(args, "shared_prefix_tokens", 0)),
         input_len_buckets=str(getattr(args, "input_len_buckets", "")),
         agent_session_spec=str(getattr(args, "agent_session_spec", "") or ""),
-        disable_hot_runtime=is_non_rsi_control,
+        disable_hot_runtime=cold_only,
         skip_runtime_profiling=is_bare_direct,
     )
     if args.engine_env_json:
@@ -486,6 +487,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
             return 0
         (run_dir / "search_protocol.json").write_text(json.dumps({
             "search_started_ts": time.time(), "agent_mode": args.agent_mode,
+            "cold_only_runtime": cold_only,
             "engine_internal_only": board.engine_internal_only,
             "reference_pack_sha256": engine.reference_pack_sha256,
             "workload": engine.slo_contract, "baseline_commit": board.base_commit,
@@ -914,7 +916,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--shared-prefix-tokens", type=int, default=0, help="Construct RAG/Agent shared-prefix workload where 60%%+ requests share a common system prompt prefix")
     p_start.add_argument("--input-len-buckets", default="", help="Comma-separated input token length buckets for heterogeneous online traffic (e.g. '1024,2048,3072,4096')")
     p_start.add_argument("--agent-session-spec", default="", help="Optional multi-turn multimodal agent_session benchmark spec ('multimodal_agent' preset or JSON path) optimizing Agent TTFT P90 with locally cached images")
-    p_start.add_argument("--weight-resident-only", action="store_true", help="Explicitly lock search to weight-resident hot swaps only")
+    runtime_mode = p_start.add_mutually_exclusive_group()
+    runtime_mode.add_argument("--weight-resident-only", action="store_true", help="Explicitly lock search to weight-resident hot swaps only")
+    runtime_mode.add_argument("--force-cold-restart", action="store_true", help="Disable hot updates and restart the engine for every candidate that passes preflight, preserving agent mode")
     p_start.add_argument("--min-gain-pct", type=float, default=0.35, help="Minimum end-to-end throughput gain percentage required to promote a candidate (default: 0.35)")
     p_start.add_argument("--reference-pack", default="", help="Reuse frozen exact inputs and numerical tolerances; never recalibrate against candidate")
     p_start.add_argument("--engine-env-json", default="", help="Explicit initial native-engine environment overrides")

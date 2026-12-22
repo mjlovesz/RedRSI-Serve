@@ -554,7 +554,7 @@ class CentralGPUScheduler:
             | set(req.prefill_launch_updates or {})
             | set(req.decode_launch_updates or {})
         )
-        hot_channel_ready = bool(getattr(self.engine, "_hook_supported", False) or getattr(self.engine, "_vllm_control_enabled", False))
+        hot_channel_ready = not cold_only_rt and bool(getattr(self.engine, "_hook_supported", False) or getattr(self.engine, "_vllm_control_enabled", False))
         if hasattr(self.engine, "requires_structural_reload"):
             cls_res = classify_engine_modification(
                 req,
@@ -565,7 +565,7 @@ class CentralGPUScheduler:
                 hot_channel_active=hot_channel_ready,
             )
             ok_tier, tier_err = verify_submission_eval_tier_contract(
-                req, cls_res, require_explicit_declaration=False
+                req, cls_res, require_explicit_declaration=False, cold_only_runtime=cold_only_rt
             )
             if not ok_tier:
                 rec = self.board.record_attempt(
@@ -808,6 +808,7 @@ class CentralGPUScheduler:
                     cli_schema=self.board.cli_schema,
                     weight_resident_only=self.board.weight_resident_only,
                     engine_internal_only=self.board.engine_internal_only,
+                    cold_only_runtime=bool(getattr(self.engine, "disable_hot_runtime", False)),
                 )
                 if not ok:
                     rec = self.board.record_attempt(
