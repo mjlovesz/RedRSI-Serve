@@ -10,6 +10,7 @@ Zero external pip dependencies:
 from __future__ import annotations
 
 import argparse
+import copy
 import fcntl
 import json
 import os
@@ -33,6 +34,19 @@ from redrsi_serve.scheduler_and_agents import (
 )
 from redrsi_serve.skills_kb import RoleSkillsAndKnowledgeBase, compute_scenario_id
 from redrsi_serve.process_ownership import enable_child_subreaper, reap_zombie_children
+from redrsi_serve.run_spec import (
+    DEFAULT_FROZEN_LAUNCH_KEYS,
+    RunSpecError,
+    build_operating_point,
+    build_stage_report,
+    derive_slo_targets,
+    load_external_check,
+    load_run_spec,
+    next_stage_run_spec,
+    operating_point_declaration,
+    spec_budget,
+    workload_from_spec,
+)
 from redrsi_serve.workflow_evolution import WorkflowAndFleetEvolver
 
 
@@ -48,6 +62,162 @@ def _update_latest_symlink(run_dir: pathlib.Path) -> None:
             pass
 
 
+
+def _apply_run_spec_to_args(args: argparse.Namespace, spec: Dict[str, Any]) -> None:
+    """The frozen RunSpec owns workload + operating point + budget for this stage."""
+    op = operating_point_declaration(spec)
+    workload = workload_from_spec(spec)
+    if op.get("client_concurrency"):
+        args.speed_concurrency = int(op["client_concurrency"])
+    if op.get("requests"):
+        args.speed_requests = int(op["requests"])
+    if workload.get("isl"):
+        args.speed_input_len = int(workload["isl"])
+    if workload.get("osl"):
+        args.speed_output_len = int(workload["osl"])
+    wm = str(workload.get("workload_mode") or "").lower()
+    if wm in ("online", "offline"):
+        args.workload_mode = wm
+    budget = spec_budget(spec)
+    if float(budget.get("wall_minutes") or 0) > 0 and float(getattr(args, "max_minutes", 0) or 0) <= 0:
+        args.max_minutes = float(budget["wall_minutes"])
+    if int(budget.get("max_no_adopt") or 0) > 0 and int(getattr(args, "max_no_gain", 0) or 0) <= 0:
+        args.max_no_gain = int(budget["max_no_adopt"])
+
+
+def _install_frozen_launch_keys(board: Any, run_spec: Optional[Dict[str, Any]]) -> None:
+    """ORSI_FORBIDDEN_LAUNCH_KEYS is the existing sandbox choke point; extend it, never replace it."""
+    if not run_spec:
+        return
+    existing = [x.strip() for x in os.environ.get("ORSI_FORBIDDEN_LAUNCH_KEYS", "").split(",") if x.strip()]
+    merged = list(dict.fromkeys(existing + list(DEFAULT_FROZEN_LAUNCH_KEYS)))
+    os.environ["ORSI_FORBIDDEN_LAUNCH_KEYS"] = ",".join(merged)
+    board.frozen_launch_keys = merged
+
+
+def _entry_calibration_view(run_spec: Dict[str, Any], args: argparse.Namespace, run_dir: pathlib.Path) -> Dict[str, Any]:
+    """Read a stage-entry external calibration snapshot; never modifies the contract limits."""
+    path = str(getattr(args, "entry_calibration", "") or "")
+    if not path:
+        default_fp = run_dir / "entry_calibration.json"
+        path = str(default_fp) if default_fp.is_file() else ""
+    data = load_external_check(path) if path else None
+    requested = str((run_spec.get("gates") or {}).get("watermark_mode") or "auto")
+    mode = "track"
+    state = "pending_external_validation"
+    calibration_id = ""
+    offset = None
+    if data and not data.get("parse_error"):
+        calibration_id = str(data.get("calibration_id") or data.get("id") or pathlib.Path(path).name)
+        # Unproven calibration is not trusted: both flags must be explicitly true.
+        stable = data.get("stable") is True and data.get("same_protocol") is True
+        state = "verified" if stable else "pending_external_validation"
+        if "offset" in data and isinstance(data["offset"], (int, float)):
+            offset = float(data["offset"])
+        elif isinstance(data.get("external_ms"), (int, float)) and isinstance(data.get("internal_ms"), (int, float)):
+            offset = round(float(data["external_ms"]) - float(data["internal_ms"]), 4)
+        if stable:
+            given = str(data.get("watermark_mode") or "").lower()
+            if given in ("track", "enforce"):
+                mode = given
+            elif "passed" in data or "verdict" in data:
+                mode = "enforce" if (bool(data.get("passed")) or str(data.get("verdict")).upper() == "PASS") else "track"
+    if requested in ("track", "enforce"):
+        mode = requested
+        if not data:
+            state = "forced_debug_mode"
+    return {"watermark_mode": mode, "calibration_state": state, "calibration_id": calibration_id, "offset": offset}
+
+
+def _baseline_measurement_from_init(init_info: Dict[str, Any], run_spec: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    decl = operating_point_declaration(run_spec)
+    ms = float(init_info.get("baseline_ms") or 0.0)
+    n = int(decl.get("requests") or init_info.get("requests") or 0)
+    qps = (n / (ms / 1000.0)) if (ms > 0 and n > 0) else 0.0
+    out = {
+        "latency_ms": ms,
+        "qps": qps,
+        "requests": n,
+        "e2e_p50_ms": init_info.get("e2e_p50_ms"),
+        "output_tok_s": init_info.get("baseline_tok_s"),
+        "p50_ttft_ms": init_info.get("baseline_p50_ttft_ms"),
+        "avg_itl_ms": init_info.get("baseline_avg_itl_ms"),
+        "avg_tpot_ms": init_info.get("baseline_avg_tpot_ms"),
+        "p95_ttft_ms": init_info.get("baseline_p95_ttft_ms"),
+        "p95_tpot_ms": init_info.get("baseline_p95_tpot_ms"),
+        "error_rate": 0.0,
+        "errors": 0,
+        "samples_path": init_info.get("baseline_samples_path") or "",
+        "n_repeats": 1,
+        "input_order_digest": init_info.get("baseline_input_order_digest") or "",
+        "tier_goodput": init_info.get("baseline_tier_goodput"),
+        "tier_pass_count": init_info.get("baseline_tier_pass_count"),
+    }
+    out["qps_per_card"] = None
+    return out
+
+
+def _finalize_stage_report(board: SharedOptimizationBoard, run_spec: Dict[str, Any], args: argparse.Namespace) -> None:
+    """Write the stage exit report (and a next-stage RunSpec file only, never start it)."""
+    if board.operating_point is None:
+        return
+    full = board.full_dict()
+    accepted = list(board.accepted_ledger)
+    first_pass = None
+    if accepted:
+        first = min(accepted, key=lambda r: r.seq_id)
+        first_pass = {
+            "seq_id": first.seq_id,
+            "wall_sec": round(max(0.0, float(first.finished_ts) - float(board.started_at)), 1),
+        }
+    summary = {
+        "run_id": board.run_dir.name,
+        "accepted_count": len(accepted),
+        "rejected_count": len(board.rejected_ledger),
+        "invalid_count": len(board.invalid_ledger),
+        "error_count": int(board.error_count),
+        "wall_minutes": round(float(full.get("wall_sec") or 0.0) / 60.0, 2),
+        "device_hours": round(float((full.get("gpu_lock") or {}).get("gpu_busy_total_s") or 0.0) / 3600.0, 4),
+        "model_calls": sum(int(a.get("llm_calls") or 0) for a in (full.get("agents") or [])),
+        "time_to_first_pass": first_pass,
+        "stop_reason": full.get("stop_reason") or "",
+        "checkpoint": str(board.board_file),
+        "rollback_ref": board.current_commit,
+        "drift_pct_record": list(board.drift_pct_record),
+        "queue_stability": None,
+        "verified_loads": [{
+            "client_concurrency": board.operating_point.get("client_concurrency"),
+            "serving_width": board.operating_point.get("serving_width"),
+        }],
+        "holdout_results": [],
+    }
+    external_path = str(getattr(args, "external_check", "") or "")
+    if not external_path:
+        default_fp = board.run_dir / "external_check.json"
+        external_path = str(default_fp) if default_fp.is_file() else ""
+    external = load_external_check(external_path) if external_path else None
+    report = build_stage_report(
+        spec=run_spec,
+        operating_point=board.operating_point,
+        board_summary=summary,
+        external_check=external,
+        drift_pct_record=list(board.drift_pct_record),
+    )
+    board.set_stage_report(report)
+    nxt = next_stage_run_spec(run_spec, report)
+    try:
+        if nxt is not None:
+            (board.run_dir / "next_stage_run_spec.json").write_text(
+                json.dumps(nxt, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        else:
+            stale = board.run_dir / "next_stage_run_spec.json"
+            if stale.is_file():
+                stale.unlink()
+    except OSError:
+        pass
+
+
 def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) -> int:
     enable_child_subreaper()
     repo_root = pathlib.Path(__file__).resolve().parents[1]
@@ -57,6 +227,10 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
     model_path = pathlib.Path(args.model).resolve()
     if not model_path.exists():
         raise FileNotFoundError(f"Model path does not exist: {model_path}")
+    run_spec: Optional[Dict[str, Any]] = None
+    if getattr(args, "run_spec", ""):
+        run_spec = load_run_spec(args.run_spec)
+        _apply_run_spec_to_args(args, run_spec)
 
     resuming = bool(args.resume_dir)
     # Lifetime ownership is an OS lease, not a stale PID file. All physical
@@ -109,6 +283,10 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
         engine.env_overrides = {
             str(k): str(v) for k, v in json.loads(args.engine_env_json).items()
         }
+    if run_spec is not None:
+        engine.run_spec = run_spec
+        engine.slo_targets = derive_slo_targets(run_spec)
+        engine.ignore_eos = bool(workload_from_spec(run_spec).get("ignore_eos", True))
     eff_tp = engine.total_accelerators
     board = SharedOptimizationBoard(
         run_dir=run_dir,
@@ -123,6 +301,27 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
     restored = board.restore_from_existing() if resuming else False
     if getattr(args, "engine_internal_only", False):
         board.engine_internal_only = True
+    if restored:
+        restored_spec = copy.deepcopy(board.run_spec)
+        if run_spec is not None:
+            if restored_spec is None:
+                msg = "Cannot attach a RunSpec to a restored legacy run; start a new stage instead (stage transitions must relock the baseline)."
+                board.request_failure(msg); raise RunSpecError(msg)
+            if restored_spec != run_spec:
+                msg = "Resume cannot change the frozen RunSpec; start a new stage instead (stage transitions must relock the baseline)."
+                board.request_failure(msg); raise RunSpecError(msg)
+        if board.operating_point is None and (restored_spec is not None or run_spec is not None):
+            msg = "Restored RunSpec has no saved OperatingPoint; start a new stage instead of resuming."
+            board.request_failure(msg); raise RunSpecError(msg)
+    if run_spec is not None:
+        board.set_run_spec(run_spec)
+        _install_frozen_launch_keys(board, run_spec)
+        engine.operating_point = board.operating_point
+    elif board.run_spec is not None:
+        # Resume preserves the frozen contract; do not let an agent alter it.
+        engine.run_spec = board.run_spec
+        engine.slo_targets = derive_slo_targets(board.run_spec)
+        engine.operating_point = board.operating_point
 
     scenario_id = compute_scenario_id(
         engine_kind=engine.engine_kind,
@@ -227,6 +426,55 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
                 flush=True,
             )
 
+        if run_spec is not None and not restored and board.operating_point is None:
+            import math as _math
+            width = int(engine._current_serving_width())
+            cal = _entry_calibration_view(run_spec, args, run_dir)
+            baseline_meas = _baseline_measurement_from_init(init_info, run_spec)
+            declared_width = operating_point_declaration(run_spec).get("expected_serving_width")
+            if declared_width is not None and int(declared_width) != width:
+                msg = (
+                    f"RunSpec expected_serving_width={declared_width} but the live launch_cfg gives "
+                    f"serving_width={width}; refusing a denominator-mismatched measurement (instrument INVALID)"
+                )
+                board.request_failure(msg)
+                raise RunSpecError(msg)
+            wl = workload_from_spec(run_spec)
+            offered = (run_spec.get("open_loop") or {}).get("initial_qps") if isinstance(run_spec.get("open_loop"), dict) else None
+            effective_spec = copy.deepcopy(run_spec)
+            decl = effective_spec.setdefault("operating_point", {})
+            decl.setdefault("client_concurrency", int(args.speed_concurrency))
+            decl.setdefault("admission_per_replica", int(args.speed_concurrency))
+            decl.setdefault("requests", int(args.speed_requests))
+            decl.setdefault("expected_serving_width", width)
+            op = build_operating_point(
+                effective_spec,
+                serving_width=width,
+                baseline_measurement=baseline_meas,
+                baseline_request_latencies_ms=init_info.get("baseline_request_latencies_ms"),
+                baseline_run_drains_ms=init_info.get("baseline_run_drains_ms"),
+                watermark_mode=cal["watermark_mode"],
+                offset=cal["offset"],
+                calibration_id=cal["calibration_id"],
+                calibration_state=cal["calibration_state"],
+                traffic_mode=str(wl.get("workload_mode") or ""),
+                input_group=str(engine.slo_contract.get("input_len_profile") or ""),
+                offered_qps=float(offered) if isinstance(offered, (int, float)) else None,
+                schedule_id=(str(engine.slo_contract.get("workload_mode") or "") + f"-c{operating_point_declaration(run_spec).get('client_concurrency')}"),
+                champion_commit=str(init_info.get("commit") or ""),
+                input_order_digest=str(init_info.get("baseline_input_order_digest") or ""),
+            )
+            op["entry_calibration"] = cal
+            board.set_operating_point(op)
+            engine.operating_point = board.operating_point
+            print(
+                f"[RedRSI-Serve] OperatingPoint locked: width={width} C={op.get('client_concurrency')} "
+                f"g={op.get('g')}% eps={op.get('eps')}% drift_threshold={op.get('drift_threshold')}% "
+                f"n_repeats={op.get('n_repeats')} watermark_mode={op.get('watermark_mode')} "
+                f"baseline_ttft={op.get('baseline_p50_ttft_ms')}ms drain_target={op.get('drain_target_ms')}ms",
+                flush=True,
+            )
+
         board.update_runtime_context(
             engine.accepted_runtime_launch,
             engine.baseline_startup_sec,
@@ -275,7 +523,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
                 except Exception:
                     pass
                 if deadline and time.monotonic() >= deadline:
-                    board.request_manual_stop(f"Reached max_minutes={active_budget_min}")
+                    board.request_budget_stop(f"Reached max_minutes={active_budget_min}; save checkpoint, no convergence inferred")
                     break
             time.sleep(2.0)
         return 0
@@ -298,6 +546,12 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
                 export_out_of_the_box_deliverable(engine, board)
             except Exception:
                 pass
+        if run_spec is not None and board.operating_point is not None:
+            try:
+                _finalize_stage_report(board, run_spec, args)
+                print(f"[RedRSI-Serve] StageReport written -> {run_dir / 'stage_report.json'}", flush=True)
+            except Exception as stage_exc:
+                print(f"[RedRSI-Serve] StageReport finalization failed: {type(stage_exc).__name__}: {stage_exc}", flush=True)
         board.finalize_shutdown()
         owner_lock.close()
 
@@ -332,7 +586,7 @@ def _spawn_detached_web_server(run_dir: pathlib.Path, runs_root: pathlib.Path, p
 
 def _make_initial_board_snapshot(args: argparse.Namespace) -> Dict[str, Any]:
     now_ts = round(time.time(), 2)
-    return {
+    snap = {
         "version": "12.4.0",
         "status": "initializing",
         "stop_reason": "",
@@ -374,9 +628,18 @@ def _make_initial_board_snapshot(args: argparse.Namespace) -> Dict[str, Any]:
         "rejected_recent": [],
         "rejected_count": 0,
     }
-
+    if getattr(args, "run_spec", ""):
+        try:
+            spec = load_run_spec(args.run_spec)
+            snap.update(run_spec=spec, slo=spec.get("slo"), gates=spec.get("gates"))
+        except Exception:
+            pass
+    return snap
 
 def cmd_start(args: argparse.Namespace) -> int:
+    if getattr(args, "run_spec", ""):
+        # Fail fast in the foreground before spawning a detached daemon on a malformed contract.
+        load_run_spec(args.run_spec)
     ts = time.strftime("%Y%m%d-%H%M%S")
     base_runs = pathlib.Path(args.runs_root)
     if args.resume_dir:
@@ -633,6 +896,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--ssh-port", type=int, default=2345, help="SSH port for peer nodes")
     p_start.add_argument("--launch-cmd", default="", help="Optional custom launch command")
     p_start.add_argument("--launch-json", default="", help="Optional JSON dict of initial deployment overrides")
+    p_start.add_argument("--run-spec", default="", help="Frozen 红藤 RunSpec JSON (SLO/workload/operating point/gates/budget); freezes the working point")
+    p_start.add_argument("--entry-calibration", "--stage-entry-calibration", dest="entry_calibration", default="", help="Optional stage-entry external calibration JSON (read-only; resolves watermark_mode/offset)")
+    p_start.add_argument("--external-check", "--stage-external-check", dest="external_check", default="", help="Optional stage-exit external acceptance JSON used for StageReport.verdict/PASS-CONTINUE-DEMOTE")
     p_start.add_argument("--runs-root", default="./runs", help="Parent directory for run artifacts (default: ./runs)")
     p_start.add_argument("--run-dir", default="", help="Explicit run directory path (default: ./runs/redrsi-<timestamp>)")
     p_start.add_argument("--resume-dir", default="", help="Existing run directory to resume from accepted commit & ledger")

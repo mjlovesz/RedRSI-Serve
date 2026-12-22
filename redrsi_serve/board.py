@@ -7,6 +7,7 @@ and are re-exported here for full backward compatibility.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import pathlib
@@ -98,6 +99,25 @@ class SharedOptimizationBoard:
         self.rejected_ledger: List[AttemptRecord] = []
         self._seen_fingerprints: Dict[str, str] = {}
 
+        # 红藤 3.0 frozen RunSpec + derived OperatingPoint, and split outcome ledgers.
+        self.run_spec: Optional[Dict[str, Any]] = None
+        self.slo: Optional[Dict[str, Any]] = None
+        self.gates: Optional[Dict[str, Any]] = None
+        self.operating_point: Optional[Dict[str, Any]] = None
+        self.stage_report: Optional[Dict[str, Any]] = None
+        self.invalid_ledger: List[AttemptRecord] = []
+        self.invalid_retries: Dict[str, int] = {}
+        self.tier_win_ledger: List[AttemptRecord] = []
+        self.reserve_ledger: List[AttemptRecord] = []
+        self.reserve_count: int = 0
+        self.error_count: int = 0
+        self.drift_pct_record: List[Dict[str, Any]] = []
+        self.drift_alarm: bool = False
+        self.drift_retest_requested: str = ""
+        self.promotion_blocked: bool = False
+        self.frozen_launch_keys: List[str] = []
+        self._drift_backstop_counter: int = 0
+
         self.agent_live: Dict[str, Dict[str, Any]] = {}
         self.deepseek_live: Dict[str, Any] = {
             "model": "",
@@ -149,7 +169,10 @@ class SharedOptimizationBoard:
             self.gpu_lock_live["gpu_busy_total_s"] = float((d.get("gpu_lock") or {}).get("gpu_busy_total_s") or 0.0)
             self.accepted_ledger = [AttemptRecord(**a) for a in (d.get("accepted_ledger") or [])]
             self.rejected_ledger = [AttemptRecord(**r) for r in (d.get("rejected_recent") or [])]
-            all_seqs = [x.seq_id for x in self.accepted_ledger + self.rejected_ledger]
+            self.tier_win_ledger = [AttemptRecord(**a) for a in (d.get("tier_win_ledger") or [])]
+            for win in self.tier_win_ledger:
+                self._seen_fingerprints[win.fingerprint] = f"already won a tier in #{win.seq_id}"
+            all_seqs = [x.seq_id for x in self.accepted_ledger + self.rejected_ledger + self.tier_win_ledger]
             self._seq = max(all_seqs) if all_seqs else 0
             for a in self.accepted_ledger:
                 self._seen_fingerprints[a.fingerprint] = f"already accepted in #{a.seq_id}"
@@ -160,6 +183,21 @@ class SharedOptimizationBoard:
                 aid = str(ag.get("agent_id") or "")
                 if aid:
                     self.agent_live[aid] = dict(ag)
+            self.run_spec = d.get("run_spec") or None
+            self.slo = d.get("slo") if d.get("slo") is not None else (self.run_spec or {}).get("slo")
+            self.gates = d.get("gates") if d.get("gates") is not None else (self.run_spec or {}).get("gates")
+            self.operating_point = d.get("operating_point") or None
+            self.stage_report = d.get("stage_report") or None
+            self.invalid_ledger = [AttemptRecord(**x) for x in (d.get("invalid_ledger") or [])]
+            self.invalid_retries = {str(k): int(v) for k, v in (d.get("invalid_retries") or {}).items()}
+            self.reserve_ledger = [AttemptRecord(**x) for x in (d.get("reserve_ledger") or [])]
+            self.reserve_count = int(d.get("reserve_count") or len(self.reserve_ledger))
+            self.error_count = int(d.get("error_count") or 0)
+            self.drift_pct_record = list(d.get("drift_pct_record") or [])
+            self.drift_alarm = bool(d.get("drift_alarm"))
+            self.promotion_blocked = bool(d.get("promotion_blocked"))
+            self.frozen_launch_keys = list(d.get("frozen_launch_keys") or [])
+            self._drift_backstop_counter = int(d.get("drift_backstop_counter") or 0)
             self._persist_unlocked()
             return self.baseline_tok_s > 0
 
@@ -179,7 +217,116 @@ class SharedOptimizationBoard:
             if profiler_report is not None:
                 self.profiler_report = dict(profiler_report)
 
+    # ------------------------------------------------------------------
+    # 红藤 3.0 frozen RunSpec / OperatingPoint / stage state
+    # ------------------------------------------------------------------
+
+    def set_run_spec(self, spec: Dict[str, Any]) -> None:
+        """Validate and freeze the RunSpec.  There is deliberately no agent-facing mutator."""
+        from redrsi_serve.run_spec import validate_run_spec
+        validate_run_spec(spec)
+        with self._lock:
+            self.run_spec = copy.deepcopy(spec)
+            self.slo = copy.deepcopy(spec.get("slo"))
+            self.gates = copy.deepcopy(spec.get("gates"))
+            try:
+                (self.run_dir / "run_spec.json").write_text(
+                    json.dumps(spec, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            except OSError:
+                pass
+            self._persist_unlocked()
+
+    def set_operating_point(self, operating_point: Optional[Dict[str, Any]]) -> None:
+        with self._lock:
+            self.operating_point = copy.deepcopy(operating_point) if operating_point else None
+            if self.operating_point is not None:
+                self.operating_point.setdefault("created_ts", round(time.time(), 2))
+                self._write_operating_point_unlocked()
+            self._persist_unlocked()
+
+    def _write_operating_point_unlocked(self) -> None:
+        path = self.run_dir / "operating_point.json"
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.operating_point, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    def set_stage_report(self, report: Optional[Dict[str, Any]]) -> None:
+        with self._lock:
+            self.stage_report = copy.deepcopy(report) if report else None
+            if report:
+                try:
+                    (self.run_dir / "stage_report.json").write_text(
+                        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+                    )
+                except OSError:
+                    pass
+            self._persist_unlocked()
+
+    def request_drift_retest(self, reason: str) -> None:
+        with self._lock:
+            if not self.drift_retest_requested:
+                self.drift_retest_requested = str(reason or "drift_retest")[:160]
+
+    def consume_drift_retest_request(self) -> str:
+        with self._lock:
+            reason = self.drift_retest_requested
+            self.drift_retest_requested = ""
+            return reason
+
+    def record_drift_retest(self, record: Dict[str, Any]) -> None:
+        with self._lock:
+            self.drift_pct_record.append(copy.deepcopy(record))
+            try:
+                if record.get("drift_pct") is not None and record.get("drift_threshold") is not None:
+                    if float(record["drift_pct"]) > float(record["drift_threshold"]):
+                        self.drift_alarm = True
+                if record.get("verdict") in ("calibrated", "alarm", "invalid"):
+                    self.drift_alarm = self.drift_alarm or record.get("verdict") == "alarm"
+            except (TypeError, ValueError):
+                pass
+            self._persist_unlocked()
+
+    def _advance_drift_backstop_counter(self, step: int = 1) -> int:
+        with self._lock:
+            self._drift_backstop_counter += max(0, int(step))
+            return self._drift_backstop_counter
+
+    def reset_drift_backstop_counter(self) -> None:
+        with self._lock:
+            self._drift_backstop_counter = 0
+
+    def operating_point_summary(self) -> Dict[str, Any]:
+        """The EvidencePack view (mode / viol / drain_target_ms / watermark margin)."""
+        op = self.operating_point or {}
+        champ = op.get("champion_snapshot") or {}
+        try:
+            from redrsi_serve.run_spec import compute_watermark
+            wm = compute_watermark(champ, op.get("effective_slo") or {}, tier=op.get("primary_tier"))
+        except Exception:
+            wm = {}
+        return {
+            "watermark_mode": op.get("watermark_mode"),
+            "viol": op.get("champion_viol"),
+            "drain_target_ms": op.get("drain_target_ms"),
+            "watermark_margin_pct": wm.get("watermark_margin_pct"),
+            "violations": wm.get("violations") or [],
+            "effective_slo": copy.deepcopy(op.get("effective_slo") or {}),
+            "g": op.get("g"), "eps": op.get("eps"),
+            "drift_threshold": op.get("drift_threshold"), "n_repeats": op.get("n_repeats"),
+            "cv_req": op.get("cv_req"), "cv_run": op.get("cv_run"),
+            "client_concurrency": op.get("client_concurrency"),
+            "admission_per_replica": op.get("admission_per_replica"),
+            "requests": op.get("requests"),
+            "serving_width": op.get("serving_width"),
+            "baseline_qps_per_card": op.get("baseline_qps_per_card"),
+            "qps_per_card_min": (op.get("effective_slo") or {}).get("qps_per_card_min"),
+            "champion_snapshot": copy.deepcopy(champ),
+            "champion_commit": op.get("champion_commit"),
+            "tier_bests": copy.deepcopy(op.get("tier_bests") or {}),
+        }
+
     def update_profiler_report(self, profiler_report: Dict[str, Any]) -> None:
+
         with self._lock:
             self.profiler_report = dict(profiler_report or {})
             if profiler_report.get("hotspots"):
@@ -392,6 +539,9 @@ class SharedOptimizationBoard:
         git_commit: str = "",
         updated_launch: Optional[Dict[str, Any]] = None,
         eval_telemetry: Optional[Dict[str, Any]] = None,
+        trial_status: Optional[str] = None,
+        decision: Optional[str] = None,
+        trial_record: Optional[Dict[str, Any]] = None,
     ) -> AttemptRecord:
         with self._lock:
             self._seq += 1
@@ -405,6 +555,8 @@ class SharedOptimizationBoard:
 
             fp = req.normalized_fingerprint()
             tel_dict = dict(eval_telemetry or {})
+            resolved_status = str(trial_status or tel_dict.get("trial_status") or "")
+            resolved_decision = str(decision or tel_dict.get("decision") or "")
             rec = AttemptRecord(
                 seq_id=self._seq,
                 req_id=req.req_id,
@@ -426,6 +578,9 @@ class SharedOptimizationBoard:
                 reject_reason=reject_reason[:260],
                 git_commit=git_commit,
                 eval_telemetry=tel_dict,
+                status=resolved_status,
+                decision=resolved_decision,
+                trial_id=str(tel_dict.get("trial_id") or f"trial-{self._seq}"),
             )
             ag_info = self.agent_live.setdefault(
                 req.agent_id,
@@ -464,6 +619,22 @@ class SharedOptimizationBoard:
             if tel_dict.get("dead_code_warning"):
                 ag_info["dead_path_hits"] = int(ag_info.get("dead_path_hits") or 0) + 1
 
+            reserve = (not accepted) and resolved_decision.upper() == "RESERVE"
+            # ERROR is candidate-attributable and excluded from the no-adopt stopping count;
+            # only a valid, complete, comparable no-improvement counts toward max_no_adopt.
+            if resolved_status:
+                # New-design statuses: only a completed, valid, comparable MEASURED reject
+                # (including a valid candidate retained as exploration reserve) counts toward
+                # max_no_adopt.  Screening-only / ERROR / INVALID never do.
+                counts_no_gain = (
+                    resolved_status.upper() == "MEASURED"
+                    and resolved_decision.upper() in ("REJECT", "RESERVE")
+                    and apply_mode != "precheck_reject"
+                    and not is_transient
+                )
+            else:
+                # Legacy flow without a RunSpec/TrialRecord: preserve original counting.
+                counts_no_gain = apply_mode != "precheck_reject" and not is_transient
             if accepted and after_ms is not None and after_tok_s is not None:
                 self.current_best_ms = round(after_ms, 2)
                 self.current_best_tok_s = round(after_tok_s, 2)
@@ -476,11 +647,45 @@ class SharedOptimizationBoard:
                 self.consecutive_gpu_no_gain = 0
                 ag_info["accepts"] = int(ag_info.get("accepts") or 0) + 1
                 ag_info["consecutive_rejects"] = 0
+                # Champion follows every confirmed ADOPT (§4.4.7); keep the entry snapshot untouched.
+                if self.operating_point is not None and isinstance(tel_dict.get("champion_measurement"), dict):
+                    from redrsi_serve.run_spec import update_champion
+                    update_champion(
+                        self.operating_point, tel_dict["champion_measurement"],
+                        commit=git_commit, change_digest=str(tel_dict.get("change_digest") or fp),
+                        confirmed_tiers=tel_dict.get("confirmed_tiers"),
+                    )
+                    self._write_operating_point_unlocked()
+            elif resolved_decision == "TIER_BEST":
+                from redrsi_serve.run_spec import update_tier_bests
+                names = tel_dict["confirmed_tiers"]
+                if (not self.operating_point or not git_commit or not names
+                        or self.operating_point.get("primary_tier") in names
+                        or tel_dict.get("tier_ref") != "refs/orsi/tier-bests/" + git_commit):
+                    raise ValueError("Incomplete independent tier result")
+                update_tier_bests(
+                    self.operating_point, tel_dict["champion_measurement"], names,
+                    commit=git_commit, change_digest=fp, git_ref=tel_dict["tier_ref"],
+                )
+                self._write_operating_point_unlocked()
+                self.tier_win_ledger.append(rec)
+                self._seen_fingerprints[fp] = f"already won a tier in #{rec.seq_id}"
+                ag_info["tier_wins"] = int(ag_info.get("tier_wins") or 0) + 1
+                ag_info["consecutive_rejects"] = 0
+                self.consecutive_gpu_no_gain = 0
+            elif reserve:
+                self.reserve_ledger.append(rec)
+                self.reserve_count += 1
+                if counts_no_gain:
+                    self.consecutive_gpu_no_gain += 1
+                    ag_info["consecutive_rejects"] = int(ag_info.get("consecutive_rejects") or 0) + 1
             else:
                 self.rejected_ledger.append(rec)
+                if resolved_status.upper() == "ERROR":
+                    self.error_count += 1
                 if not is_transient:
                     self._seen_fingerprints[fp] = f"already rejected in #{rec.seq_id}: {rec.reject_reason[:80]}"
-                if apply_mode != "precheck_reject" and not is_transient:
+                if counts_no_gain:
                     self.consecutive_gpu_no_gain += 1
                     ag_info["consecutive_rejects"] = int(ag_info.get("consecutive_rejects") or 0) + 1
             ag_info["win_rate_pct"] = round(
@@ -490,8 +695,78 @@ class SharedOptimizationBoard:
             # Preserve every outcome, including failures beyond the TUI's last-30 window.
             with (self.run_dir / "attempts.jsonl").open("a", encoding="utf-8") as journal:
                 journal.write(json.dumps({"attempt": dataclasses.asdict(rec), "request": dataclasses.asdict(req)}, ensure_ascii=False) + "\n")
+            self._append_trial_record_unlocked(rec, trial_record or tel_dict.get("trial_record"))
 
             self._evaluate_stopping_unlocked()
+            self._persist_unlocked()
+            return rec
+
+    def _append_trial_record_unlocked(self, rec: AttemptRecord, trial_record: Optional[Dict[str, Any]]) -> None:
+        """Append the Appendix A.3 TrialRecord view next to the attempt journal."""
+        if not isinstance(trial_record, dict):
+            return
+        try:
+            row = dict(trial_record)
+            row.setdefault("seq_id", rec.seq_id)
+            row.setdefault("trial_id", rec.trial_id or f"trial-{rec.seq_id}")
+            row.setdefault("decision", rec.decision)
+            row.setdefault("accepted", rec.accepted)
+            with (self.run_dir / "trial_records.jsonl").open("a", encoding="utf-8") as journal:
+                journal.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    def record_invalid_attempt(
+        self,
+        req: PatchRequest,
+        *,
+        apply_mode: str,
+        reject_reason: str,
+        eval_telemetry: Optional[Dict[str, Any]] = None,
+        gpu_eval_sec: float = 0.0,
+        retry_key: str = "",
+    ) -> AttemptRecord:
+        """Record an INVALID (instrument-side) measurement.
+
+        It never enters rejected_ledger / no_adopt / expert negative feedback and never earns
+        a gain; it consumes only the per-candidate-and-work-point INVALID retry budget (§4.4.5).
+        """
+        with self._lock:
+            self._seq += 1
+            tel_dict = dict(eval_telemetry or {})
+            tel_dict.setdefault("trial_status", "INVALID")
+            tel_dict.setdefault("decision", "INVALID")
+            rec = AttemptRecord(
+                seq_id=self._seq, req_id=req.req_id, agent_id=req.agent_id, role=req.role,
+                target_scope=req.target_scope, fingerprint=req.normalized_fingerprint(),
+                hypothesis=_clean_hypothesis_text(req.hypothesis, max_chars=1200),
+                accepted=False, apply_mode=apply_mode,
+                before_ms=self.current_best_ms, after_ms=None,
+                before_tok_s=self.current_best_tok_s, after_tok_s=None,
+                speedup_pct=0.0, byte_exact_passed=False, unit_test_passed=True,
+                gpu_eval_sec=round(gpu_eval_sec, 2), reject_reason=reject_reason[:260],
+                eval_telemetry=tel_dict, status="INVALID", decision="INVALID",
+                trial_id=str(tel_dict.get("trial_id") or f"trial-{self._seq}"),
+            )
+            self.invalid_ledger.append(rec)
+            op = self.operating_point or {}
+            key = retry_key or (
+                f"{rec.fingerprint}|c={op.get('client_concurrency')}|w={op.get('serving_width')}"
+            )
+            retry_count = int(self.invalid_retries.get(key) or 0) + 1
+            self.invalid_retries[key] = retry_count
+            rec.eval_telemetry["retry_count"] = retry_count
+            budget = int(((self.run_spec or {}).get("budget") or {}).get("max_invalid_retries", 2))
+            if retry_count > budget:
+                self.promotion_blocked = True
+                self.status = "stopped_invalid_budget"
+                self.stop_reason = (
+                    f"INVALID retry budget exhausted for candidate {rec.fingerprint} at this operating point "
+                    f"({retry_count - 1} retries): {reject_reason[:200]} | checkpoint={self.run_dir / 'shared_board.json'}"
+                )
+            with (self.run_dir / "attempts.jsonl").open("a", encoding="utf-8") as journal:
+                journal.write(json.dumps({"attempt": dataclasses.asdict(rec), "request": dataclasses.asdict(req)}, ensure_ascii=False) + "\n")
+            self._append_trial_record_unlocked(rec, tel_dict.get("trial_record"))
             self._persist_unlocked()
             return rec
 
@@ -507,6 +782,13 @@ class SharedOptimizationBoard:
             if self.status.startswith("stopped_"):
                 return True, self.stop_reason
             return False, ""
+
+    def request_budget_stop(self, reason: str = "Budget exhausted") -> None:
+        """Wall-clock budget exhaustion is its own stop class and never implies convergence."""
+        with self._lock:
+            self.status = "stopped_budget"
+            self.stop_reason = f"budget_exhausted: {reason}" if not str(reason).startswith("budget_exhausted") else str(reason)
+            self._persist_unlocked()
 
     def request_manual_stop(self, reason: str = "Manual stop requested") -> None:
         with self._lock:
@@ -667,6 +949,12 @@ class SharedOptimizationBoard:
                 },
                 "workflow_evolution": dict(self.workflow_evolution),
             }
+            if self.operating_point is not None:
+                snap_out["operating_point"] = self.operating_point_summary()
+            if self.run_spec is not None:
+                snap_out["run_spec"] = copy.deepcopy(self.run_spec)
+                snap_out["slo"] = copy.deepcopy(self.slo)
+                snap_out["gates"] = copy.deepcopy(self.gates)
             if requesting_role == "global_coordinator":
                 snap_out["fleet_health_summary"] = [
                     {
@@ -753,6 +1041,24 @@ class SharedOptimizationBoard:
                 "rejected_count": len(self.rejected_ledger),
                 "accepted_ledger": [dataclasses.asdict(a) for a in self.accepted_ledger],
                 "rejected_recent": [dataclasses.asdict(r) for r in self.rejected_ledger[-30:]],
+                "run_spec": self.run_spec,
+                "slo": self.slo,
+                "gates": self.gates,
+                "operating_point": self.operating_point,
+                "watermark": self.operating_point_summary() if self.operating_point is not None else None,
+                "stage_report": self.stage_report,
+                "invalid_count": len(self.invalid_ledger),
+                "invalid_ledger": [dataclasses.asdict(a) for a in self.invalid_ledger[-30:]],
+                "invalid_retries": dict(self.invalid_retries),
+                "reserve_count": self.reserve_count,
+                "tier_win_ledger": [dataclasses.asdict(a) for a in self.tier_win_ledger],
+                "reserve_ledger": [dataclasses.asdict(a) for a in self.reserve_ledger[-30:]],
+                "error_count": self.error_count,
+                "drift_pct_record": list(self.drift_pct_record),
+                "drift_alarm": self.drift_alarm,
+                "promotion_blocked": self.promotion_blocked,
+                "frozen_launch_keys": list(self.frozen_launch_keys),
+                "drift_backstop_counter": self._drift_backstop_counter,
             }
 
     def _persist_unlocked(self) -> None:

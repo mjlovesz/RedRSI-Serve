@@ -462,6 +462,8 @@ class ParallelNestedWorkflowRunner:
                     profile_summary={"hotspots": snap.get("hotspots"), "stage_waterfall": snap.get("stage_waterfall")},
                     out_dir=r_dir / "stagnation_doctor",
                 )
+                if doc_plan.get("recalibrate_accepted_baseline") and hasattr(board, "request_drift_retest"):
+                    board.request_drift_retest("stagnation_doctor_recalibrate_accepted_baseline")
                 self.doctor_directive = str(doc_plan.get("next_round_directive") or "")
                 raw_it = doc_plan.get("inspect_targets")
                 if isinstance(raw_it, list):

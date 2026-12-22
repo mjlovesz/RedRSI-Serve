@@ -125,4 +125,8 @@ class AttemptRecord:
     git_commit: str = ""
     eval_telemetry: Dict[str, Any] = field(default_factory=dict)
     finished_ts: float = field(default_factory=time.time)
+    # 红藤 3.0 TrialRecord status/decision (design §4.4.5–§4.4.6).  Empty on legacy records.
+    status: str = ""
+    decision: str = ""
+    trial_id: str = ""
 

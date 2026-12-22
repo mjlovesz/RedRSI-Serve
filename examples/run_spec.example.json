@@ -1,0 +1,42 @@
+{
+  "spec_version": "1.1",
+  "objective": "capacity",
+  "slo": {
+    "p50_ttft_ms": 420,
+    "avg_tpot_ms": 12,
+    "qps_per_card_min": 0.30,
+    "watermark_uplift_pct": 0
+  },
+  "workload": {
+    "isl": 13500,
+    "osl": 720,
+    "ignore_eos": true,
+    "workload_mode": "online"
+  },
+  "operating_point": {
+    "client_concurrency": 33,
+    "admission_per_replica": 33,
+    "requests": 165,
+    "expected_serving_width": 12
+  },
+  "gates": {
+    "gain_multiplier": 2.0,
+    "drift_floor_pct": 3.0,
+    "track_regression_cap_pct": 25.0,
+    "drift_backstop_trials": 100,
+    "watermark_mode": "auto"
+  },
+  "open_loop": {
+    "initial_qps": 3.6,
+    "admission_candidates": [33],
+    "sample_counts": [33, 165, 495],
+    "min_duration_s": 120,
+    "max_queue_growth_rps": 0.01,
+    "required_for_delivery": true
+  },
+  "budget": {
+    "wall_minutes": 480,
+    "max_no_adopt": 25,
+    "max_invalid_retries": 2
+  }
+}
