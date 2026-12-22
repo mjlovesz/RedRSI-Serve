@@ -4,8 +4,6 @@ Unlike the native convenience RPC, all DP engine acknowledgements are retained.
 This module deliberately does not enable the unrestricted developer API.
 """
 
-from __future__ import annotations
-
 import asyncio
 import hmac
 import json
@@ -30,6 +28,7 @@ _COLLECTIVE_RPC_ACTIONS = frozenset(
 
 def attach_control(app: Any) -> Any:
     """Register the token-authenticated `/orsi/control` RPC route on a vLLM FastAPI app."""
+    # Evaluate the local Request annotation here so FastAPI can inject the request.
     from fastapi import HTTPException, Request
 
     token = os.environ.get("OPEN_RSI_CONTROL_TOKEN", "")

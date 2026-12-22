@@ -92,6 +92,10 @@ class EngineHotSwapMixin:
                 ok_all = bool(workers) and all(bool(w.get("ok")) for w in workers)
                 first_bad = next((w for w in workers if not w.get("ok")), None)
                 base_info = dict(first_bad if first_bad is not None else (workers[0] if workers else {}))
+                if act == "hot_code" and any(w.get("inactive_target") for w in workers):
+                    if not all(w.get("inactive_target") and w.get("server_untouched") for w in workers):
+                        return False, {"error": "Workers disagree on the active implementation",
+                                       "server_untouched": False, "recovery_required": True}
                 if any(isinstance(w.get("call_counts"), dict) for w in workers):
                     merged_cc: Dict[str, int] = {}
                     merged_ec: Dict[str, int] = {}
@@ -517,6 +521,7 @@ class EngineHotSwapMixin:
                             rec_req = bool(info_c.get("recovery_required", not untouched))
                             _rollback_all(mark_server_dirty=rec_req, revert_hook=(not untouched and not rec_req))
                             tb_hint = str(info_c.get("traceback") or "")[-300:].strip()
+                            reason = "Inactive patch target" if info_c.get("inactive_target") else "Hot code swap failed"
                             return {
                                 "accepted": False,
                                 "trial_status": "ERROR",
@@ -525,7 +530,7 @@ class EngineHotSwapMixin:
                                 "unit_test_passed": True,
                                 "byte_exact_passed": False,
                                 "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                                "reject_reason": f"Hot code swap failed: {info_c.get('error')} {tb_hint}".strip(),
+                                "reject_reason": f"{reason}: {info_c.get('error')} {tb_hint}".strip(),
                                 "eval_telemetry": {"prior_recovery_sec": prior_recovery_sec, "server_untouched": untouched},
                             }
                     else:
