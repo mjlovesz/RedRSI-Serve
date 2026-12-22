@@ -141,7 +141,10 @@ class OpenAICompatibleLLMClient:
         # non-thinking JSON decision; allow explicit opt-in via env for models
         # that need reasoning. `reasoning_effort` is kept in the signature for
         # call-site compatibility but is not forwarded by default.
-        disable_thinking = os.environ.get("REDRSI_LLM_DISABLE_THINKING", "1").strip().lower() not in ("0", "false", "no")
+        disable_thinking = (
+            not getattr(self, "_provider_rejects_chat_template_kwargs", False)
+            and os.environ.get("REDRSI_LLM_DISABLE_THINKING", "1").strip().lower() not in ("0", "false", "no")
+        )
         payload: Dict[str, Any] = {
             "model": self.model,
             "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
@@ -167,8 +170,9 @@ class OpenAICompatibleLLMClient:
                 if exc.code != 400:
                     raise
                 details = exc.read().decode(errors="replace")
-                if "chat_template_kwargs" in details and "chat_template_kwargs" in payload:
+                if "chat_template_kwargs" in payload:
                     payload.pop("chat_template_kwargs")
+                    self._provider_rejects_chat_template_kwargs = True
                 elif "reasoning_effort" in details and "reasoning_effort" in payload:
                     payload.pop("reasoning_effort")
                 elif "response_format" in payload:
@@ -221,7 +225,8 @@ class OpenAICompatibleLLMClient:
                     audit_dir.mkdir(parents=True, exist_ok=True)
                     (audit_dir/f"{time.time_ns()}-{uuid.uuid4().hex[:6]}.json").write_text(json.dumps(audit))
                 payload["max_tokens"] = min(32768, payload["max_tokens"]*2)
-                payload["chat_template_kwargs"] = {"thinking": False}
+                if not getattr(self, "_provider_rejects_chat_template_kwargs", False):
+                    payload["chat_template_kwargs"] = {"thinking": False}
                 payload.pop("reasoning_effort", None)
                 payload["messages"][-1]["content"] = (
                     user_prompt

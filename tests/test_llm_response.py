@@ -50,4 +50,28 @@ class LLMResponseTests(unittest.TestCase):
         self.assertNotIn('chat_template_kwargs', requests[0])
         self.assertEqual(requests[0]['reasoning_effort'], 'medium')
 
+    def test_generic_cloud_400_strips_chat_template_kwargs_without_echoing_field_name(self):
+        import urllib.error
+        requests = []
+        def call(req, **kwargs):
+            payload = json.loads(req.data)
+            requests.append(payload)
+            if 'chat_template_kwargs' in payload:
+                raise urllib.error.HTTPError(
+                    req.full_url, 400, 'Bad Request', {},
+                    io.BytesIO(b'{"error":{"message":"Extra inputs are not permitted"}}'),
+                )
+            return io.BytesIO(json.dumps({
+                'choices': [{'finish_reason': 'stop', 'message': {'content': '{"action":"abstain","summary":"ok"}'}}],
+                'usage': {'prompt_tokens': 8, 'completion_tokens': 4},
+            }).encode())
+        client = OpenAICompatibleLLMClient(api_base='http://127.0.0.1/v1', api_key='test', model='test')
+        with patch('redrsi_serve.scheduler_and_agents._DIRECT_OPENER.open', side_effect=call):
+            res, _, _ = client.chat_json_with_stats('system', 'task')
+        self.assertEqual(res['action'], 'abstain')
+        self.assertEqual(len(requests), 2)
+        self.assertIn('chat_template_kwargs', requests[0])
+        self.assertNotIn('chat_template_kwargs', requests[1])
+        self.assertIn('response_format', requests[1])
+
 if __name__=='__main__':unittest.main()

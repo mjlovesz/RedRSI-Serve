@@ -37,9 +37,26 @@ class PPURuntimeDetectionTests(unittest.TestCase):
             prof = detect_accelerator_profile(environment=env)
         self.assertEqual(prof["vendor"], "ppu")
         self.assertEqual(prof["count"], 16)
+        self.assertEqual(prof["mem_gb"], 96.0)
         self.assertIn("810E", prof["name"])
         self.assertEqual(prof["visible_env"], "CUDA_VISIBLE_DEVICES")
         self.assertEqual(prof["native_ext_backend"], "nvcc_cuda")
+
+    def test_detect_ppu_mib_memory_unit_and_ppu_visible_devices(self):
+        env = {"PATH": "/usr/bin:/bin", "PPU_VISIBLE_DEVICES": "0,1,2,3"}
+        inv = "\n".join(f"PPU {i}: PPU-ZW810E (UUID: GPU-{i})" for i in range(16))
+        def which(name, path=None):
+            return "/usr/bin/ppu-smi" if name == "ppu-smi" else None
+        with mock.patch("redrsi_serve.runtime.hardware.shutil.which", side_effect=which), \
+             mock.patch("redrsi_serve.runtime.hardware.subprocess.run") as run:
+            run.side_effect = [
+                mock.Mock(returncode=0, stdout=inv, stderr=""),
+                mock.Mock(returncode=0, stdout="98304", stderr=""),  # MiB format
+            ]
+            prof = detect_accelerator_profile(environment=env)
+        self.assertEqual(prof["vendor"], "ppu")
+        self.assertEqual(prof["count"], 4)
+        self.assertEqual(prof["mem_gb"], 96.0)
 
     def test_detect_ppu_via_env_without_ppu_smi(self):
         env = {"PPU_SDK": "/opt/pg1", "PPU_VERSION": "2.2.1", "PATH": "/usr/bin"}

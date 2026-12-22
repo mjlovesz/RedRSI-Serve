@@ -23,6 +23,8 @@
 
 ## 🔥 最新动态
 
+- **`[2026-12-22]`** 🧩 **国产算力生态扩容与 `v1.1` 发布**：新增昆仑芯 **`P800` XPU**（[`kunlun-sglang-hotswap`](./engines/hotswap-runtime/kunlun-sglang-hotswap/)，[#7](https://github.com/redai-studio/RedRSI-Serve/issues/7)）与平头哥 **`PPU-ZW810E`**（[`ppu-sglang-hotswap`](./engines/hotswap-runtime/ppu-sglang-hotswap/)，[#9](https://github.com/redai-studio/RedRSI-Serve/pull/9)）热更新与自动探测一等支持，并合入热更新调用计数与冷启动容错修复（[#6](https://github.com/redai-studio/RedRSI-Serve/issues/6)）。
+- **`[2026-12-15]`** 🌐 **项目展示主页与进化直播台上线**：发布中英双语 [项目主页与 8 场景进化轨迹回放台](https://redai-studio.github.io/RedRSI-Serve/?lang=zh) 及零门槛上手教程。
 - **`[2026-12-11]`** 📄 **技术报告正式上线 arXiv**：[*RedRSI-Serve: A Trustworthy, High-Efficiency, and Self-Evolving Multi-Agent RSI System for Production LLM Serving*](https://arxiv.org/abs/2612.18163)。
 - **`[2026-12-11]`** 🚀 **RedRSI-Serve `v1.0` 正式开源**：发布多智能体 RSI 控制面、三层热更新基础引擎（`SGLang` / `vLLM` / `vLLM-Ascend`）及 [8 大场景无损优化引擎包](./engines/README_zh.md)。
 
@@ -204,6 +206,7 @@ EOF
 | [`vllm-hotswap`](./engines/hotswap-runtime/vllm-hotswap/) | [`vllm-project/vllm`](https://github.com/vllm-project/vllm) (`v0.8.5+`) | Token 鉴权 `/orsi/control` 分布式控制路由、`RSIWorkerExtension` 幂等 `@CustomOp` 原地重绑定与 `CUDAGraphWrapper` 重捕获 | [EN](./engines/hotswap-runtime/vllm-hotswap/README.md) · [中文](./engines/hotswap-runtime/vllm-hotswap/README_zh.md) |
 | [`vllm-ascend-hotswap`](./engines/hotswap-runtime/vllm-ascend-hotswap/) | [`vllm-project/vllm-ascend`](https://github.com/vllm-project/vllm-ascend) (`v0.8.5rc1+`) | 昇腾 `ACLGraphWrapper` 全局图内存池安全重建（`torch_npu`）、Triton-Ascend 热替换、CANN `StaticKernel` 持久化缓存 | [EN](./engines/hotswap-runtime/vllm-ascend-hotswap/README.md) · [中文](./engines/hotswap-runtime/vllm-ascend-hotswap/README_zh.md) |
 | [`ppu-sglang-hotswap`](./engines/hotswap-runtime/ppu-sglang-hotswap/) | [`sgl-project/sglang`](https://github.com/sgl-project/sglang) PPU 分支（CUDA 兼容层、`xpu_graph`） | 平头哥 `PPU-ZW810E` 经 SGLang 接入：原地显存扩容与图重捕获（`vendor=ppu`、`ppu-smi` 识别）、全 Rank ZMQ 热更新钩子 | [EN](./engines/hotswap-runtime/ppu-sglang-hotswap/README.md) · [中文](./engines/hotswap-runtime/ppu-sglang-hotswap/README_zh.md) |
+| [`kunlun-sglang-hotswap`](./engines/hotswap-runtime/kunlun-sglang-hotswap/) | [`sgl-project/sglang`](https://github.com/sgl-project/sglang) + `sglang-kunlun`（`torch_xmlir`、`BKCL`） | 昆仑芯 `P800` XPU 经 SGLang 接入：启动期 `XMLIR` 静态解码图原地保护、链式 OOT `sitecustomize` 钩子、`xpu-smi` 与 `xcudart` 环境自动净化 | [EN](./engines/hotswap-runtime/kunlun-sglang-hotswap/README.md) · [中文](./engines/hotswap-runtime/kunlun-sglang-hotswap/README_zh.md) |
 
 ### 2. 技术报告全场景无损优化引擎发布包（[`engines/releases/`](./engines/releases/)）
 

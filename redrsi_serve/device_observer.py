@@ -1,18 +1,62 @@
-"""External hardware sampling. Lock ownership is deliberately not a utilization metric.
+"""External hardware sampling across NVIDIA GPU, Huawei Ascend NPU, Kunlunxin XPU, and PPU.
 
 Run beside an experiment; raw JSONL samples preserve missing observations as missing.
-NVIDIA idle fraction is device-samples with SM utilization <=5%, not wall-clock kernel occupancy.
+Idle fraction is device-samples with compute utilization <=5%, not wall-clock kernel occupancy.
 """
 import argparse
 import csv
 import json
+import os
 import pathlib
+import re
+import shutil
 import subprocess
 import time
 
 
-def sample_nvidia():
-    p = subprocess.run(['nvidia-smi', '--query-gpu=uuid,utilization.gpu,memory.used,power.draw',
+def sample_kunlun():
+    xbin = shutil.which('xpu-smi') or '/usr/local/xpu/bin/xpu-smi'
+    p = subprocess.run([xbin], capture_output=True, text=True, timeout=4, env={**os.environ, 'LD_LIBRARY_PATH': ''})
+    if p.returncode:
+        raise RuntimeError(p.stderr.strip()[:200])
+    rows = re.findall(r'\|\s*([^|]*?)\s*\|\s*(\d+)\s*MiB\s*/\s*(\d+)\s*MiB\s*\|\s*(\d+)%', p.stdout or '')
+    devices = []
+    for idx, (col1, mu, mt, util) in enumerate(rows):
+        pm = re.search(r'(\d+(?:\.\d+)?)\s*W\s*/', col1)
+        devices.append(dict(
+            uuid=f'xpu-{idx}',
+            sm_util_pct=float(util),
+            memory_used_mib=float(mu),
+            memory_total_mib=float(mt),
+            power_w=float(pm.group(1)) if pm else None,
+        ))
+    if not devices:
+        raise RuntimeError('No Kunlunxin XPU device samples returned')
+    return devices
+
+
+def sample_ascend():
+    nbin = shutil.which('npu-smi') or '/usr/local/Ascend/driver/tools/npu-smi'
+    p = subprocess.run([nbin, 'info'], capture_output=True, text=True, timeout=4)
+    if p.returncode or 'Ascend' not in (p.stdout or ''):
+        raise RuntimeError((p.stderr or p.stdout or 'npu-smi failed').strip()[:200])
+    rows = re.findall(r'\|\s*(?:[0-9A-Fa-f]{4}:[^\n|]+|NA)\s*\|\s*(\d+)\s+\d+\s*/\s*\d+\s+(\d+)\s*/\s*(\d+)', p.stdout or '')
+    devices = []
+    for idx, (util, mu, mt) in enumerate(rows):
+        devices.append(dict(
+            uuid=f'npu-{idx}',
+            sm_util_pct=float(util),
+            memory_used_mib=float(mu),
+            memory_total_mib=float(mt),
+            power_w=None,
+        ))
+    if not devices:
+        raise RuntimeError('No Ascend NPU device samples returned')
+    return devices
+
+
+def sample_nvidia(smi_bin: str = 'nvidia-smi'):
+    p = subprocess.run([smi_bin, '--query-gpu=uuid,utilization.gpu,memory.used,power.draw',
                         '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=4)
     if p.returncode:
         raise RuntimeError(p.stderr.strip()[:200])
@@ -61,7 +105,11 @@ def main():
                 break
         start = time.monotonic()
         samples += 1
-        record = dict(ts=time.time(), source='nvidia-smi', devices=[], error=None)
+        has_xpu = bool(shutil.which('xpu-smi') or pathlib.Path('/usr/local/xpu/bin/xpu-smi').is_file())
+        has_ppu = bool(shutil.which('ppu-smi'))
+        has_npu = bool(shutil.which('npu-smi') or pathlib.Path('/usr/local/Ascend/driver/tools/npu-smi').is_file())
+        src_name = 'xpu-smi' if has_xpu else ('ppu-smi' if has_ppu else ('npu-smi' if has_npu else 'nvidia-smi'))
+        record = dict(ts=time.time(), source=src_name, devices=[], error=None)
         try:
             board = json.loads((root/'shared_board.json').read_text())
             lock = board.get('gpu_lock') or {}
@@ -69,7 +117,14 @@ def main():
         except (OSError, ValueError):
             record['scheduler'] = None
         try:
-            record['devices'] = sample_nvidia()
+            if has_xpu:
+                record['devices'] = sample_kunlun()
+            elif has_ppu:
+                record['devices'] = sample_nvidia('ppu-smi')
+            elif has_npu:
+                record['devices'] = sample_ascend()
+            else:
+                record['devices'] = sample_nvidia('nvidia-smi')
             for d in record['devices']:
                 u = d['sm_util_pct']
                 if u is not None:

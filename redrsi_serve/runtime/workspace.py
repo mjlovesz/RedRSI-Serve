@@ -403,6 +403,10 @@ class EngineWorkspaceMixin:
                 ]
             if is_multimodal and self.decode_host:
                 candidates.append(("language_only", True))
+            if self.accelerator_profile.get("vendor") in ("kunlun", "ppu"):
+                candidates.append(("sampling_backend", "pytorch"))
+                candidates.append(("disable_overlap_schedule", True))
+                candidates.append(("disable_prefill_cuda_graph", True))
             if has_linear_attn and not self.minimal_baseline:
                 candidates.extend([
                     ("mamba_ssm_dtype", "bfloat16"),
@@ -438,7 +442,7 @@ class EngineWorkspaceMixin:
         pkg_dir = pathlib.Path(__file__).resolve().parents[1]
         shutil.copy2(pkg_dir / "operator_probe.py", self.hook_dir / "orsi_operator_probe.py")
         shim_source = (
-            "import os, sys\n"
+            "import importlib.util, os, sys\n"
             "_hd = os.path.dirname(os.path.abspath(__file__))\n"
             "if _hd not in sys.path:\n"
             "    sys.path.insert(0, _hd)\n"
@@ -447,6 +451,20 @@ class EngineWorkspaceMixin:
             "    install_sglang_hot_hook()\n"
             "except Exception:\n"
             "    pass\n"
+            "# Chain-load any downstream OOT platform sitecustomize.py (e.g., sglang-kunlun)\n"
+            "for _p in list(sys.path):\n"
+            "    if not _p or os.path.abspath(_p) == _hd:\n"
+            "        continue\n"
+            "    _cand = os.path.join(_p, 'sitecustomize.py')\n"
+            "    if os.path.isfile(_cand):\n"
+            "        try:\n"
+            "            _sp = importlib.util.spec_from_file_location('_orsi_chained_sitecustomize', _cand)\n"
+            "            if _sp and _sp.loader:\n"
+            "                _mod = importlib.util.module_from_spec(_sp)\n"
+            "                _sp.loader.exec_module(_mod)\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "        break\n"
         )
         if self.engine_kind == "vllm":
             shutil.copy2(pkg_dir / "sglang_hot_hook.py", self.hook_dir / "sglang_hot_hook.py")
@@ -472,7 +490,7 @@ class EngineWorkspaceMixin:
         probe = (
             "import importlib.util, json, pathlib\n"
             "out = {}\n"
-            "for pkg in ('sglang', 'vllm', 'vllm_ascend'):\n"
+            "for pkg in ('sglang', 'sglang_kunlun', 'vllm', 'vllm_ascend', 'vllm_kunlun'):\n"
             "    try:\n"
             "        sp = importlib.util.find_spec(pkg)\n"
             "        if sp and sp.origin:\n"

@@ -184,6 +184,43 @@ class EngineLifecycleMixin:
             # Disable the 65,536-M single-threaded startup precompile sweep (saves ~83s per restart; active Ms JIT & cache on demand)
             "SGLANG_JIT_DEEPGEMM_PRECOMPILE": "0",
         })
+        if self.accelerator_profile.get("vendor") == "kunlun":
+            xpu_vis = (
+                env.get("XPU_VISIBLE_DEVICES", "").strip()
+                or env.get("CXPU_VISIBLE_DEVICES", "").strip()
+                or ",".join(str(i) for i in range(int(self.accelerator_profile.get("count") or 8)))
+            )
+            env["XPU_VISIBLE_DEVICES"] = xpu_vis
+            env["CUDA_VISIBLE_DEVICES"] = xpu_vis
+            for bad_k in ("XPU_DUMMY_EVENT", "SGLANG_PLATFORM", "SGLANG_USE_XPU"):
+                env.pop(bad_k, None)
+            env.setdefault("SGLANG_IS_FLASHINFER_AVAILABLE", "False")
+            env.setdefault("XMLIR_FORCE_USE_XPU_GRAPH", "1")
+            env.setdefault("XPU_USE_FAST_SWIGLU", "1")
+            env.setdefault("XPU_USE_DEFAULT_CTX", "1")
+            env.setdefault("XMLIR_ENABLE_FAST_FC", "1")
+            env.setdefault("XMLIR_CUDNN_ENABLED", "1")
+            env.setdefault("CUDA_GRAPH_OPTIMIZE_STREAM", "1")
+            py_exe_root = pathlib.Path(self.python_bin).resolve().parent.parent
+            xcudart_dir = py_exe_root / "xcudart" / "lib"
+            extra_xpu_libs = [
+                str(xcudart_dir) if xcudart_dir.is_dir() else "",
+                str(py_exe_root / "lib"),
+            ]
+            for sp_xmlir in py_exe_root.glob("lib/python*/site-packages/torch_xmlir"):
+                extra_xpu_libs.append(str(sp_xmlir))
+                if (sp_xmlir / "lib").is_dir():
+                    extra_xpu_libs.append(str(sp_xmlir / "lib"))
+            # Strip container NVIDIA CUDA 13 paths on Kunlun XPU so xcudart 12.9 Kunlun shim binds cleanly
+            cleaned_ld = ":".join(
+                p for p in (env.get("LD_LIBRARY_PATH") or "").split(":")
+                if p and "/usr/local/nvidia" not in p and "/usr/local/cuda" not in p and p != "/usr/local/xpu/so"
+            )
+            valid_xpu_libs = [p for p in extra_xpu_libs if p and pathlib.Path(p).is_dir()]
+            if valid_xpu_libs:
+                env["LD_LIBRARY_PATH"] = merge_paths(*valid_xpu_libs, cleaned_ld)
+            elif cleaned_ld != (env.get("LD_LIBRARY_PATH") or ""):
+                env["LD_LIBRARY_PATH"] = cleaned_ld
         if self.accelerator_profile.get("vendor") == "ascend":
             if pathlib.Path("/host-lib64/libhrn5-rdmav34.so").is_file():
                 cur_lp = env.get("LD_PRELOAD", "")

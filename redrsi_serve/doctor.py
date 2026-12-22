@@ -83,6 +83,9 @@ def _detect_engine_state(
     elif accel_vendor == "ppu":
         # Zhenwu PPU runs SGLang through a CUDA-compat layer (no vLLM/torch_npu).
         recommended = "sglang"
+    elif accel_vendor == "kunlun":
+        # Kunlunxin P800 runs SGLang (`sglang-kunlun` over `torch_xmlir` + `BKCL`).
+        recommended = "sglang"
     elif accel_vendor == "ascend" or pkgs.get("vllm_ascend"):
         recommended = "vllm"
     elif pkgs.get("sglang"):
@@ -303,12 +306,22 @@ def _build_recommended_commands(
         else (
             "sglang-16xPPU-ZW810E-DS-V4.1"
             if accel_vendor == "ppu"
-            else ("vllm-8xH800-Qwen-27B" if eng_arg == "vllm" else "sglang-8xH800-Qwen-27B")
+            else (
+                "sglang-8xKunlunP800-Qwen-35B"
+                if accel_vendor == "kunlun"
+                else ("vllm-8xH800-Qwen-27B" if eng_arg == "vllm" else "sglang-8xH800-Qwen-27B")
+            )
         )
+    )
+    prep_backend = (
+        "vllm-ascend"
+        if accel_vendor == "ascend"
+        else ("ppu" if accel_vendor == "ppu" else ("kunlun" if accel_vendor == "kunlun" else eng_arg))
     )
     return {
         "preflight_tests": "PYTHONPATH=. python3 -m unittest discover -s tests",
         "zero_gpu_demo": "./redrsi-serve demo --once",
+        "prepare_hotswap_engine": f"./redrsi-serve prepare-engine --backend {prep_backend}",
         "live_rsi_start": (
             f"./redrsi-serve start --model {model_arg} --engine-src auto "
             f"--engine-kind {eng_arg} --minimal-baseline --allow-cold-restart "

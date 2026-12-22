@@ -188,14 +188,58 @@ def _resolve_serving_python(python_bin: str = "") -> str:
 
 
 def detect_accelerator_profile(python_bin: str = sys.executable, environment=None) -> Dict[str, Any]:
-    """Auto-detect NVIDIA CUDA, Huawei Ascend NPU, AMD ROCm, or Alibaba Pingtouge PPU (`PPU-ZW810E`).
-
-    PPU (Zhenwu 810E) is exposed to PyTorch through a CUDA-compatible fork: it is
-    managed by `ppu-smi` (not `nvidia-smi`) and identified by `PPU_*` environment
-    variables, while still answering `torch.cuda.*`.  It must be detected before
-    the generic CUDA branch so it is not mislabeled as an NVIDIA GPU.
-    """
+    """Auto-detect NVIDIA CUDA, Huawei Ascend NPU, Kunlunxin XPU (`P800`), Alibaba Pingtouge PPU (`PPU-ZW810E`), or AMD ROCm."""
     environment=dict(environment or os.environ)
+    # --- Baidu Kunlunxin XPU (`P800` / `P800 OAM`) -------------------------
+    # Managed by `xpu-smi` (must run with cleared LD_LIBRARY_PATH so container CUDA 13
+    # paths do not clash with Kunlun `xcudart` shim) and `XPU_VISIBLE_DEVICES` / `BKCL_*`.
+    xpu_smi_bin = shutil.which("xpu-smi", path=environment.get("PATH")) or (
+        "/usr/local/xpu/bin/xpu-smi" if pathlib.Path("/usr/local/xpu/bin/xpu-smi").is_file() else None
+    )
+    kunlun_env = any(
+        key in environment
+        for key in ("XPU_VISIBLE_DEVICES", "CXPU_VISIBLE_DEVICES", "XMLIR_HOME", "BKCL_RING_BUFFER_SIZE")
+    ) or pathlib.Path("/dev/xpuctrl").exists()
+    if xpu_smi_bin or kunlun_env:
+        try:
+            count = 0
+            mem_gb = 96.0  # Kunlunxin P800 OAM ships 96 GiB HBM per card.
+            raw_chip = "P800 OAM"
+            detected_kunlun = bool(kunlun_env)
+            if xpu_smi_bin:
+                clean_xpu_env = {**environment, "LD_LIBRARY_PATH": ""}
+                xr = subprocess.run([xpu_smi_bin], capture_output=True, text=True, timeout=5, check=False, env=clean_xpu_env)
+                xout = xr.stdout or ""
+                if xr.returncode == 0 and ("XPU-SMI" in xout or "P800" in xout or "Kunlun" in xout):
+                    detected_kunlun = True
+                    mem_rows = re.findall(r"\|\s*(\d+)\s*MiB\s*/\s*(\d+)\s*MiB\s*\|\s*(\d+)%", xout)
+                    name_rows = re.findall(r"\|\s*\d+\s+([A-Za-z0-9_-]+(?:\s+OAM|\s+PCIe)?)\s+", xout)
+                    count = len(mem_rows) or len(name_rows) or 0
+                    if mem_rows and float(mem_rows[0][1]) > 0:
+                        raw_mem = float(mem_rows[0][1])
+                        mem_gb = round(raw_mem / 1024.0, 1) if raw_mem > 1024.0 else round(raw_mem, 1)
+                    if name_rows:
+                        raw_chip = name_rows[0].strip()
+            if detected_kunlun:
+                vis = (
+                    environment.get("XPU_VISIBLE_DEVICES", "").strip()
+                    or environment.get("CXPU_VISIBLE_DEVICES", "").strip()
+                )
+                vis_cnt = len([x for x in vis.split(",") if x.strip()]) if vis else 0
+                count = vis_cnt or count or 8
+                chip = raw_chip if "kunlun" in raw_chip.lower() else f"Kunlunxin {raw_chip}"
+                return {
+                    "vendor": "kunlun",
+                    "count": max(1, count),
+                    "mem_gb": mem_gb,
+                    "name": chip,
+                    "arch": "kl3_xpu",
+                    "visible_env": "XPU_VISIBLE_DEVICES",
+                    "native_ext_backend": "triton_xpu",
+                }
+        except Exception:
+            pass
+
     # --- Alibaba Pingtouge Zhenwu PPU (PPU-ZW810E) -------------------------
     # Runs SGLang through a CUDA-compat torch.cuda layer; NOT torch.xpu, NOT vLLM,
     # NOT nvidia-smi.  See skills/ppu-810e/SKILL.md for the full platform model.
@@ -219,7 +263,10 @@ def detect_accelerator_profile(python_bin: str = sys.executable, environment=Non
                 nm = re.search(r"PPU-ZW\d+[A-Z]*|PPU-[A-Za-z0-9_-]+", raw_inventory)
                 if nm:
                     name = nm.group(0).strip(" ,:")
-            vis = environment.get("CUDA_VISIBLE_DEVICES", "").strip()
+            vis = (
+                environment.get("CUDA_VISIBLE_DEVICES", "").strip()
+                or environment.get("PPU_VISIBLE_DEVICES", "").strip()
+            )
             vis_cnt = len([x for x in vis.split(",") if x.strip()]) if vis else 0
             count = vis_cnt or count or 16
             mem_gb = 96.0  # ZW810E ships 96 GiB HBM per card.
@@ -231,9 +278,9 @@ def detect_accelerator_profile(python_bin: str = sys.executable, environment=Non
                     )
                     first_lines = (mr.stdout or "").strip().splitlines()
                     if first_lines:
-                        mib = float(first_lines[0].strip().split(",")[0].strip())
-                        if mib > 0:
-                            mem_gb = round(mib / 1024.0, 1)
+                        raw_val = float(first_lines[0].strip().split(",")[0].strip())
+                        if raw_val > 0:
+                            mem_gb = round(raw_val / 1024.0, 1) if raw_val > 1024.0 else round(raw_val, 1)
             except Exception:
                 pass
             arch = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_") or "ppu_zw810e"
