@@ -695,6 +695,11 @@ class EngineWorkspaceMixin:
         if acc_snap.is_file():
             loaded_acc = json.loads(acc_snap.read_text(encoding="utf-8"))
             self.launch_cfg.update({k: v for k, v in loaded_acc.items() if not str(k).startswith("_")})
+        # The old resident generation stored its worker shim in the launch snapshot.
+        # Cold-only mode deliberately does not install that shim. Leave user extensions alone.
+        if (getattr(self, "disable_hot_runtime", False)
+                and self.launch_cfg.get("worker_extension_cls") == "orsi_vllm_worker.RSIWorkerExtension"):
+            self.launch_cfg.pop("worker_extension_cls")
         stage_snap = self.engine_dir / "orsi_accepted_stage_overrides.json"
         if stage_snap.is_file():
             st_obj = json.loads(stage_snap.read_text(encoding="utf-8"))
