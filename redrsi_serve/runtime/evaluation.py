@@ -218,10 +218,11 @@ class EngineEvaluationMixin:
             ]
         elif self.input_len_buckets:
             self.golden_speed_inputs = [_seq(self.input_len_buckets[i % len(self.input_len_buckets)]) for i in range(self.speed_requests)]
-        elif self.workload_mode == "offline" and self.speed_input_len in (3840, 4096):
+        elif (self.workload_mode == "offline" and self.speed_input_len in (3840, 4096)
+              and not getattr(self, "run_spec", None)):
             bucket_lens = (512, 1024, 2048, 4096, 8192)
             self.golden_speed_inputs = [_seq(bucket_lens[i % len(bucket_lens)]) for i in range(self.speed_requests)]
-        elif self.speed_input_len == 3840:
+        elif self.speed_input_len == 3840 and not getattr(self, "run_spec", None):
             bucket_lens = (1024, 2048, 3072, 9216)
             self.golden_speed_inputs = [_seq(bucket_lens[i % 4]) for i in range(self.speed_requests)]
         else:
@@ -278,10 +279,11 @@ class EngineEvaluationMixin:
                                 _real_seq(self.input_len_buckets[i % len(self.input_len_buckets)], i)
                                 for i in range(self.speed_requests)
                             ]
-                        elif self.workload_mode == "offline" and self.speed_input_len in (3840, 4096):
+                        elif (self.workload_mode == "offline" and self.speed_input_len in (3840, 4096)
+                              and not getattr(self, "run_spec", None)):
                             bucket_lens = (512, 1024, 2048, 4096, 8192)
                             self.golden_speed_inputs = [_real_seq(bucket_lens[i % len(bucket_lens)], i) for i in range(self.speed_requests)]
-                        elif self.speed_input_len == 3840:
+                        elif self.speed_input_len == 3840 and not getattr(self, "run_spec", None):
                             bucket_lens = (1024, 2048, 3072, 9216)
                             self.golden_speed_inputs = [_real_seq(bucket_lens[i % 4], i) for i in range(self.speed_requests)]
                         else:
@@ -528,6 +530,33 @@ class EngineEvaluationMixin:
             return _finalize_acc(True, f"spec_lossless(lp0_err={mean_lp0:.4f},jac={mean_jac:.2f})")
         return False, f"Speculative precision gate failed (lp0_err={mean_lp0:.4f}, jaccard={mean_jac:.2f})", all_tokens, packed_bytes
 
+    def _current_serving_width(self) -> int:
+        """Take the serving width live from launch_cfg (§4.3); never board.tp_size."""
+        from redrsi_serve.run_spec import serving_width_from_launch
+        nodes = int(getattr(self, "num_nodes", 1) or 1)
+        return int(serving_width_from_launch(
+            dict(getattr(self, "launch_cfg", {}) or {}),
+            decode_host=str(getattr(self, "decode_host", "") or ""),
+            prefill_overrides=dict(getattr(self, "prefill_overrides", {}) or {}),
+            decode_overrides=dict(getattr(self, "decode_overrides", {}) or {}),
+            node_count=nodes if not getattr(self, "peer_hosts", None) else (1 + len(getattr(self, "peer_hosts", []))),
+        ) or 1)
+
+    def _write_request_samples(self, client_info: Dict[str, Any]) -> str:
+        samples = client_info.get("request_samples") or []
+        if not samples:
+            return ""
+        try:
+            out_dir = self.run_dir / "samples"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            path = out_dir / f"speed-{time.time_ns()}-{secrets.token_hex(3)}.jsonl"
+            with path.open("w", encoding="utf-8") as handle:
+                for sample in samples:
+                    handle.write(json.dumps(sample, ensure_ascii=False) + "\n")
+            return str(path)
+        except Exception:
+            return ""
+
     def _run_speed_subset(
         self,
         inputs: List[List[int]],
@@ -540,28 +569,60 @@ class EngineEvaluationMixin:
         model_id=str(self.launch_cfg.get('served_model_name') or self.launch_cfg.get('model') or self.model_path)
         req_timeout = 900 if self.workload_mode == "offline" else 360
         started_ts=time.time()
-        rows,dt,client_info=asyncio.run(run_requests(inputs,concurrency,out_len,self.port,self.engine_kind,model_id,timeout=req_timeout))
+        ignore_eos = bool(getattr(self, "ignore_eos", True))
+        rows,dt,client_info=asyncio.run(run_requests(
+            inputs,concurrency,out_len,self.port,self.engine_kind,model_id,timeout=req_timeout,
+            stream=True, ignore_eos=ignore_eos))
         finished_ts=time.time()
         tot_out = sum(r[0] for r in rows)
         tot_in = sum(len(x[0]) if (isinstance(x, tuple) and len(x) == 2) else len(x) for x in inputs)
         errs = sum(0 if r[2] else 1 for r in rows)
         e2es = sorted(r[1] for r in rows)
         p95_idx = min(len(e2es) - 1, int(len(e2es) * 0.95)) if e2es else 0
+        width = self._current_serving_width()
+        qps = round(max(0, len(rows) - errs) / dt, 3)
+        samples_path = self._write_request_samples(client_info)
         result = {
             "latency_ms": round(dt * 1000.0, 2),
+            "elapsed_s": dt,
             "drain_sec": round(dt, 3),
-            "qps": round(max(0, len(rows) - errs) / dt, 3),
+            "qps": qps,
+            "qps_per_card": round(qps / max(1, width), 6),
+            "serving_width": width,
             "output_tok_s": round(tot_out / dt, 2),
             "total_tok_s": round((tot_in + tot_out) / dt, 2),
             "e2e_p50_ms": round(e2es[len(e2es) // 2], 1) if e2es else 0.0,
             "e2e_p95_ms": round(e2es[p95_idx], 1) if e2es else 0.0,
-            "tpot_est_ms": round((e2es[len(e2es) // 2] / max(1, out_len)), 2) if e2es else 0.0,
+            # Streaming instrumentation replaces the old e2e_p50/out_len TPOT proxy.
+            "p50_ttft_ms": client_info.get("p50_ttft_ms"),
+            "avg_ttft_ms": client_info.get("avg_ttft_ms"),
+            "p95_ttft_ms": client_info.get("p95_ttft_ms"),
+            "avg_itl_ms": client_info.get("avg_itl_ms"),
+            "itl_p99_ms": client_info.get("itl_p99_ms"),
+            "avg_tpot_ms": client_info.get("avg_tpot_ms"),
+            "p95_tpot_ms": client_info.get("p95_tpot_ms"),
+            "stream_metrics_available": bool(client_info.get("stream_metrics_available")),
+            "stream_metrics_reason": client_info.get("stream_metrics_reason") or "",
+            "itl_unavailable_requests": client_info.get("itl_unavailable_requests", 0),
+            "merged_chunk_requests": client_info.get("merged_chunk_requests", 0),
+            "cached_tokens": client_info.get("cached_tokens", 0),
+            "send_lag_ms": client_info.get("send_lag_ms", 0.0),
+            "input_order_digest": client_info.get("input_order_digest") or "",
+            "input_sha256": client_info.get("input_sha256") or [],
+            "samples_path": samples_path,
+            "n_repeats": 1,
+            "median_of": [round(dt * 1000.0, 2)],
             "error_rate": errs / max(1, len(rows)),
             "errors":errs,
+            "error_types": dict(client_info.get("error_types") or {}),
             "requests":len(rows),
             "client_telemetry":client_info,
             "window_start_ts":started_ts,"window_end_ts":finished_ts,
         }
+        targets = getattr(self, "slo_targets", None) or {}
+        if isinstance(targets, dict) and str(targets.get("objective") or "").lower() == "goodput":
+            from redrsi_serve.run_spec import compute_tier_goodput
+            result.update(compute_tier_goodput(client_info.get("request_samples") or [], targets.get("effective_slo") or {}, dt))
         if self.engine_kind=='sglang':
             try:
                 result['worker_observation']=observe_sglang_workers(getattr(self,'_active_log_paths',[]),started_ts,finished_ts,
@@ -616,6 +677,34 @@ class EngineEvaluationMixin:
             return result
         result=self._run_speed_subset(self.golden_speed_inputs, concurrency=self.speed_concurrency)
         self.latest_full_workload_observation=result.get('worker_observation')
+        return result
+
+    def _run_open_loop_once(self, request_rate: float, inputs: List[List[int]], output_len: Optional[int] = None) -> Dict[str, Any]:
+        """Fixed-arrival open-loop qualification window (design §3.5).
+
+        Scheduler-qualified use is on-demand: callers decide when an admitted candidate needs
+        the open arrival check.  Table schedules are precomputed; TTFT is measured from the
+        planned arrival time, including emission lag and queueing.
+        """
+        from redrsi_serve.async_benchmark import run_open_loop_requests
+        width = self._current_serving_width()
+        model_id = self._served_model_id()
+        req_timeout = 900 if self.workload_mode == "offline" else 360
+        result = asyncio.run(run_open_loop_requests(
+            inputs, float(request_rate), self.port, self.engine_kind, model_id,
+            timeout=req_timeout, output_len=int(output_len or self.speed_output_len),
+            ignore_eos=bool(getattr(self, "ignore_eos", True)),
+        ))
+        result["samples_path"] = self._write_request_samples(result)
+        result["serving_width"] = width
+        result["qps_per_card"] = round(float(result.get("qps") or 0.0) / max(1, width), 6)
+        targets = getattr(self, "slo_targets", None) or {}
+        if isinstance(targets, dict) and str(targets.get("objective") or "").lower() == "goodput":
+            from redrsi_serve.run_spec import compute_tier_goodput
+            result.update(compute_tier_goodput(
+                result.get("request_samples") or [], targets.get("effective_slo") or {},
+                result["elapsed_s"],
+            ))
         return result
 
     # ------------------------------------------------ All-Node Hot-Swap & Fast Eval

@@ -106,6 +106,10 @@ class ResidentSGLangEngine(
         self.resident_prefill_capacity = max(0, int(resident_prefill_capacity))
         self.profile_python_stacks = profile_python_stacks
         self.workload_mode = "offline" if str(workload_mode).strip().lower() == "offline" else "online"
+        self.ignore_eos: bool = True
+        self.run_spec: Optional[Dict[str, Any]] = None
+        self.slo_targets: Dict[str, Any] = {}
+        self.operating_point: Optional[Dict[str, Any]] = None
         self.minimal_baseline = bool(minimal_baseline)
         self.shared_prefix_tokens = max(0, int(shared_prefix_tokens))
         self.input_len_buckets: Tuple[int, ...] = tuple(

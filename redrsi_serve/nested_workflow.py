@@ -462,6 +462,8 @@ class ParallelNestedWorkflowRunner:
                     profile_summary={"hotspots": snap.get("hotspots"), "stage_waterfall": snap.get("stage_waterfall")},
                     out_dir=r_dir / "stagnation_doctor",
                 )
+                if doc_plan.get("recalibrate_accepted_baseline") and hasattr(board, "request_drift_retest"):
+                    board.request_drift_retest("stagnation_doctor_recalibrate_accepted_baseline")
                 self.doctor_directive = str(doc_plan.get("next_round_directive") or "")
                 raw_it = doc_plan.get("inspect_targets")
                 if isinstance(raw_it, list):
@@ -965,6 +967,14 @@ class ParallelNestedWorkflowRunner:
             # =================================================================
             # STEP 6/6: DECIDE & PERSIST SHARED TASK NOTES
             # =================================================================
+            # These outcomes carry no negative evidence about the candidate.
+            if getattr(rec, "status", "") in ("INVALID", "ISOLATE") or getattr(rec, "decision", "") == "TIER_BEST":
+                label = rec.decision or rec.status
+                detail = rec.reject_reason or f"Saved independent tier result {rec.git_commit}"
+                self.last_feedback = f"STEP 6 {label} #{rec.seq_id}: {detail}"
+                self.board.update_agent_status(self.agent_id, self.role, "6/6_" + label.lower(),
+                                               detail[:90], req.target_scope)
+                return
             tel_str = json.dumps(rec.eval_telemetry, ensure_ascii=False) if rec.eval_telemetry else "{}"
             fleet_str = f" | Fleet autoscaling: {fleet_notes}" if fleet_notes else ""
             is_transient_rej = (not rec.accepted) and any(

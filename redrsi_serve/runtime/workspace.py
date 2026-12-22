@@ -222,6 +222,24 @@ class EngineWorkspaceMixin:
                     break
         return src, clean_ref
 
+    def _apply_run_spec_operating_point_defaults(self, cli_schema: Dict[str, Dict[str, Any]]) -> None:
+        """Set the admission cap from RunSpec without overriding an explicit --launch-json value.
+
+        The default derivation sets max_running_requests/max_num_seqs to the client concurrency;
+        the frozen operating point declares the per-replica admission instead (§3.4).
+        """
+        spec = getattr(self, "run_spec", None)
+        if not spec:
+            return
+        from redrsi_serve.run_spec import operating_point_declaration
+        adm = operating_point_declaration(spec).get("admission_per_replica")
+        if not isinstance(adm, (int, float)) or adm <= 0:
+            return
+        explicit = set((getattr(self, "initial_launch_overrides", {}) or {}).keys())
+        for key in ("max_running_requests", "max_num_seqs"):
+            if key in cli_schema and key not in explicit:
+                self.launch_cfg[key] = int(adm)
+
     def _build_default_launch_cfg(self, cli_schema: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
         """Construct clean baseline launch args dynamically filtered against the live engine's `--help` schema."""
         cfg_file = self.model_path / "config.json"
@@ -506,6 +524,7 @@ class EngineWorkspaceMixin:
         cli_schema = self.extract_cli_schema()
         self._cli_schema_cache = dict(cli_schema)
         self.launch_cfg = self._build_default_launch_cfg(cli_schema)
+        self._apply_run_spec_operating_point_defaults(cli_schema)
         self._start_async_checkpoint_page_cache_prewarm()
         self.model_introspection = introspect_model_and_engine(
             self.model_path,
@@ -533,6 +552,7 @@ class EngineWorkspaceMixin:
         self.refresh_accepted_runtime_launch()
 
         base_ms=base_tok_s=e2e_p50_ms=None
+        baseline_stream: Dict[str, Any] = {}
         if calibrate_performance:
             print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 4/5] Running warmup + matched FastProbe & Full-Batch 1.00x baseline calibration...", flush=True)
             # Persist every reference sample. Warm the exact full workload,
@@ -553,9 +573,58 @@ class EngineWorkspaceMixin:
                 self.best_wave_ms = round((w1["latency_ms"] + w2["latency_ms"]) / 2.0, 2)
             m1 = sample('full_1',self._run_speed_once)
             m2 = sample('full_2',self._run_speed_once)
+            m3 = sample('full_3', self._run_speed_once) if getattr(self, 'run_spec', None) else None
             base_ms = round((m1["latency_ms"] + m2["latency_ms"]) / 2.0, 2)
             base_tok_s = round((m1["output_tok_s"] + m2["output_tok_s"]) / 2.0, 2)
             e2e_p50_ms=round((m1["e2e_p50_ms"]+m2["e2e_p50_ms"])/2,1)
+            baseline_stream = {}
+            if m3 is not None:
+                from redrsi_serve.async_benchmark import _input_digests
+                from redrsi_serve.run_spec import derive_slo_targets, instrument_self_check
+                targets = derive_slo_targets(self.run_spec)
+                decl, workload = targets["operating_point"], targets["workload"]
+                expected = {
+                    "requests": decl.get("requests") or self.speed_requests,
+                    "expected_serving_width": decl.get("expected_serving_width") or self._current_serving_width(),
+                    "expected_isl": workload.get("isl"), "expected_osl": workload.get("osl"),
+                    "cache_policy": workload.get("cache_policy", "no_cache"),
+                    "effective_slo": targets["effective_slo"],
+                    "input_order_digest": _input_digests(self.golden_speed_inputs)[0],
+                }
+                for index, window in enumerate((m1, m2, m3), 1):
+                    check = instrument_self_check(window, expected)
+                    if check["decision"]:
+                        raise ValueError(f"{check['decision']} baseline window {index}: " + "; ".join(check["reasons"]))
+                import statistics as _stats
+                def _med3(key):
+                    vals = [m.get(key) for m in (m1, m2, m3)]
+                    vals = [float(v) for v in vals if isinstance(v, (int, float))]
+                    return round(_stats.median(vals), 4) if vals else None
+                base_ms, base_tok_s = _med3("latency_ms"), _med3("output_tok_s")
+                req_samples = (m1.get('client_telemetry') or {}).get('request_samples') or []
+                baseline_stream = {
+                    'baseline_p50_ttft_ms': _med3('p50_ttft_ms'),
+                    'baseline_avg_itl_ms': _med3('avg_itl_ms'),
+                    'baseline_avg_tpot_ms': _med3('avg_tpot_ms'),
+                    'baseline_p95_ttft_ms': _med3('p95_ttft_ms'),
+                    'baseline_p95_tpot_ms': _med3('p95_tpot_ms'),
+                    'baseline_request_latencies_ms': [
+                        float(s.get('e2e_ms')) for s in req_samples if s.get('ok') and isinstance(s.get('e2e_ms'), (int, float))
+                    ],
+                    'baseline_run_drains_ms': [float(m['latency_ms']) for m in (m1, m2, m3) if isinstance(m.get('latency_ms'), (int, float))],
+                    'baseline_samples_path': m1.get('samples_path') or '',
+                    'baseline_stream_metrics_available': bool(m1.get('stream_metrics_available')),
+                    'baseline_input_order_digest': m1.get('input_order_digest') or '',
+                }
+                tier_names = sorted(set().union(*[set((m.get('tier_goodput') or {}).keys()) for m in (m1, m2, m3)]))
+                if tier_names:
+                    tier_med = {}
+                    for tier_name in tier_names:
+                        vals = [float(m['tier_goodput'][tier_name]) for m in (m1, m2, m3)
+                                if isinstance((m.get('tier_goodput') or {}).get(tier_name), (int, float))]
+                        tier_med[tier_name] = round(_stats.median(vals), 4) if vals else None
+                    baseline_stream['baseline_tier_goodput'] = tier_med
+                    baseline_stream['baseline_tier_pass_count'] = dict(m1.get('tier_pass_count') or {})
 
         if collect_profile:
             print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 5/5] Capturing hardware kernel hotspots & stage waterfall...", flush=True)
@@ -592,6 +661,7 @@ class EngineWorkspaceMixin:
             "probe_ms": self.best_probe_ms,
             "e2e_p50_ms": e2e_p50_ms,
             "performance_calibrated":calibrate_performance,
+            **baseline_stream,
             "slo_contract": dict(self.slo_contract),
             "cli_schema": cli_schema,
             "golden_sha256": hashlib.sha256(self.golden_acc_bytes).hexdigest()[:16],

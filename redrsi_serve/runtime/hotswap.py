@@ -21,6 +21,7 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -414,6 +415,8 @@ class EngineHotSwapMixin:
                         _rollback_all(mark_server_dirty=self._server_dirty, revert_hook=False)
                         return {
                             "accepted": False,
+                            "trial_status": "ERROR",
+                            "decision": "ERROR",
                             "apply_mode": "unit_test_reject",
                             "unit_test_passed": False,
                             "byte_exact_passed": False,
@@ -479,6 +482,8 @@ class EngineHotSwapMixin:
                             _rollback_all(mark_server_dirty=True)
                             return {
                                 "accepted": False,
+                                "trial_status": "ERROR",
+                                "decision": "ERROR",
                                 "apply_mode": apply_mode,
                                 "unit_test_passed": True,
                                 "byte_exact_passed": False,
@@ -514,6 +519,8 @@ class EngineHotSwapMixin:
                             tb_hint = str(info_c.get("traceback") or "")[-300:].strip()
                             return {
                                 "accepted": False,
+                                "trial_status": "ERROR",
+                                "decision": "ERROR",
                                 "apply_mode": apply_mode,
                                 "unit_test_passed": True,
                                 "byte_exact_passed": False,
@@ -534,6 +541,8 @@ class EngineHotSwapMixin:
                 _rollback_all(mark_server_dirty=needs_structural_restart)
                 return {
                     "accepted": False,
+                    "trial_status": "ERROR",
+                    "decision": "ERROR",
                     "apply_mode": apply_mode,
                     "unit_test_passed": True,
                     "byte_exact_passed": False,
@@ -601,9 +610,9 @@ class EngineHotSwapMixin:
                 }
                 if full_res is not None:
                     tel.update({
-                        "full_ms": full_res["latency_ms"],
+                        "full_ms": full_res.get("latency_ms"),
                         "best_full_ms": current_best_ms,
-                        "full_tok_s": full_res["output_tok_s"],
+                        "full_tok_s": full_res.get("output_tok_s"),
                         "full_p50_ms": full_res.get("e2e_p50_ms", 0.0),
                         "full_p95_ms": full_res.get("e2e_p95_ms", 0.0),
                         "worker_observation":full_res.get("worker_observation"),
@@ -615,6 +624,8 @@ class EngineHotSwapMixin:
                 _rollback_all(mark_server_dirty=needs_structural_restart)
                 return {
                     "accepted": False,
+                    "trial_status": "SCREENING",
+                    "decision": "SCREENING",
                     "apply_mode": apply_mode,
                     "unit_test_passed": True,
                     "byte_exact_passed": True,
@@ -630,6 +641,8 @@ class EngineHotSwapMixin:
                     _rollback_all(mark_server_dirty=needs_structural_restart)
                     return {
                         "accepted": False,
+                        "trial_status": "SCREENING",
+                        "decision": "SCREENING",
                         "apply_mode": apply_mode,
                         "unit_test_passed": True,
                         "byte_exact_passed": True,
@@ -668,6 +681,8 @@ class EngineHotSwapMixin:
                     _rollback_all(mark_server_dirty=needs_structural_restart)
                     return {
                         "accepted": False,
+                        "trial_status": "SCREENING",
+                        "decision": "SCREENING",
                         "apply_mode": apply_mode,
                         "unit_test_passed": True,
                         "byte_exact_passed": True,
@@ -683,6 +698,8 @@ class EngineHotSwapMixin:
                     _rollback_all(mark_server_dirty=needs_structural_restart)
                     return {
                         "accepted": False,
+                        "trial_status": "SCREENING",
+                        "decision": "SCREENING",
                         "apply_mode": apply_mode,
                         "unit_test_passed": True,
                         "byte_exact_passed": True,
@@ -706,27 +723,58 @@ class EngineHotSwapMixin:
                 )
 
             self._eval_phase("full_benchmark")
-            s1 = self._run_speed_once()
-            tel = _gather_eval_telemetry(s1)
-            if wave_res is not None:
-                tel["wave_ms"] = wave_res["latency_ms"]
-                tel["best_wave_ms"] = best_wave
-            if s1["error_rate"] > float(self.slo_contract["max_error_rate"]):
-                _rollback_all(mark_server_dirty=needs_structural_restart)
-                return {
-                    "accepted": False,
-                    "apply_mode": apply_mode,
-                    "unit_test_passed": True,
-                    "byte_exact_passed": True,
-                    "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                    "reject_reason": f"SLO violation: error_rate={s1['error_rate']} > 0",
-                    "eval_telemetry": tel,
-                }
-            cand_ms = s1["latency_ms"]
-            cand_tok_s = s1["output_tok_s"]
-            threshold_ms = current_best_ms / (1.0 + min_gain_pct / 100.0)
+            op = getattr(self, "operating_point", None)
+            use_wm = isinstance(op, dict) and isinstance(op.get("effective_slo"), dict)
 
-            if cand_ms <= threshold_ms:
+            def _measure_block():
+                try:
+                    n_repeat = max(1, min(3, int(op.get("n_repeats") or 1))) if use_wm else 1
+                except Exception:
+                    n_repeat = 1
+                windows = [self._run_speed_once() for _ in range(n_repeat)]
+                if n_repeat == 1:
+                    return dict(windows[0]), windows
+                from redrsi_serve.run_spec import combine_repeat_measurements
+                return combine_repeat_measurements(windows), windows
+
+            def _scalar_measurement_fields(measurement):
+                return {
+                    k: measurement.get(k) for k in (
+                        "latency_ms", "qps", "qps_per_card", "serving_width", "requests",
+                        "p50_ttft_ms", "avg_itl_ms", "itl_p99_ms", "avg_tpot_ms",
+                        "p95_ttft_ms", "p95_tpot_ms", "e2e_p50_ms", "e2e_p95_ms",
+                        "output_tok_s", "total_tok_s", "tier_goodput", "tier_pass_count",
+                        "error_rate", "errors", "n_repeats", "median_of", "samples_path",
+                        "error_types", "request_rate", "plan_count", "queue_growth_rps", "send_lag_ms",
+                        "stream_metrics_available", "drain_sec", "cached_tokens",
+                        "window_drains_ms", "input_order_digest", "elapsed_s",
+                    )
+                }
+
+            def _make_trial_record(measurement, status_value, decision_value, reason_value, phase="primary"):
+                from redrsi_serve.run_spec import build_trial_record
+                return build_trial_record(
+                    trial_id=f"{req.req_id}:{phase}",
+                    candidate_id=req.req_id,
+                    base_commit=previous_commit,
+                    base_champion=str((op or {}).get("champion_commit") or ""),
+                    apply_mode=apply_mode,
+                    measurement=measurement,
+                    operating_point=op or {},
+                    status=status_value,
+                    decision=decision_value,
+                    reason=str(reason_value or ""),
+                    golden={"present": True, "detail": str(acc_reason)},
+                    phase=phase,
+                    hypothesis=req.hypothesis,
+                    quality_result={"accuracy_ok": True, "detail": str(acc_reason)},
+                    change_digest=req.normalized_fingerprint(),
+                    input_order_digest=str(measurement.get("input_order_digest") or ""),
+                    cache_policy=str((op or {}).get("cache_policy") or ""),
+                )
+
+            def _commit_candidate(cand_ms, cand_tok_s):
+                nonlocal hot_commit_attempted, committed_candidate
                 self._eval_phase("commit")
                 # Do not clear the resident rollback stack until the candidate
                 # has a real, checked, reproducible source/config commit.
@@ -745,7 +793,7 @@ class EngineHotSwapMixin:
                     self.best_wave_ms = min(best_wave, wave_res["latency_ms"]) if best_wave > 0 else wave_res["latency_ms"]
                 with contextlib.suppress(Exception):
                     self.refresh_accepted_runtime_launch()
-                return {
+                accept_out = {
                     "accepted": True,
                     "apply_mode": apply_mode,
                     "unit_test_passed": True,
@@ -758,12 +806,209 @@ class EngineHotSwapMixin:
                     "updated_launch": dict(self.launch_cfg),
                     "eval_telemetry": tel,
                 }
+                if tel.get("trial_status"):
+                    accept_out["trial_status"] = tel["trial_status"]
+                if tel.get("decision"):
+                    accept_out["decision"] = tel["decision"]
+                return accept_out
+
+            def _open_loop_qualification(names):
+                """Qualify each surviving tier against its own open-arrival SLO."""
+                from redrsi_serve.async_benchmark import _input_digests
+                from redrsi_serve.run_spec import compute_watermark, inspect_window_failures, validate_run_spec
+
+                measured = {}
+                def invalid(reason):
+                    return {"ok": False, "invalid": True, "decision": "INVALID", "reason": reason,
+                            "evidence_valid": False, "service_failure": False, "qualified_tiers": [],
+                            "result": _scalar_measurement_fields(measured) if measured else {}}
+
+                spec = getattr(self, "run_spec", None) or {}
+                ol = op.get("open_loop", spec.get("open_loop"))
+                if "open_loop" in op and spec.get("open_loop") != ol:
+                    return invalid("Open-loop policy differs from the frozen operating point")
+                if ol is None:
+                    return None
+                try:
+                    validate_run_spec(spec)
+                    if ol.get("required_for_delivery") is False:
+                        return None
+                    rate, n_requests = float(ol["initial_qps"]), int(ol["sample_counts"][-1])
+                    golden = self.golden_speed_inputs
+                    if not golden or _input_digests(golden)[0] != op.get("input_order_digest"):
+                        return invalid("Open-loop input source differs from frozen inputs")
+                    inputs = [golden[i % len(golden)] for i in range(n_requests)]
+                    expected = dict(op, requests=n_requests, n_repeats=1,
+                                    input_order_digest=_input_digests(inputs)[0])
+                    measured = self._run_open_loop_once(rate, inputs)
+                    if measured.get("request_rate") != rate or measured.get("plan_count") != n_requests:
+                        return invalid("Open-loop rate or plan count differs from the frozen schedule")
+                    failure = inspect_window_failures([measured], expected)
+                    if failure:
+                        return dict(failure, ok=False, invalid=failure["decision"] == "INVALID",
+                                    n_requests=n_requests, rate=rate, result=_scalar_measurement_fields(measured))
+                except Exception as exc:
+                    return invalid(f"Open-loop configuration or measurement failed: {type(exc).__name__}: {exc}")
+                watermarks = {name: compute_watermark(measured, op["effective_slo"], tier=name)
+                              for name in sorted(names)}
+                passed = [name for name, wm in watermarks.items() if wm["feasible"]]
+                reasons = [] if passed else ["No confirmed tier meets its open-loop watermark"]
+                growth = measured.get("queue_growth_rps")
+                max_growth = ol.get("max_queue_growth_rps")
+                if max_growth is not None:
+                    if not isinstance(growth, (int, float)) or not math.isfinite(growth):
+                        return invalid("Missing queue growth evidence")
+                    if growth > max_growth:
+                        reasons.append(f"queue growth {growth} > {max_growth} rps")
+                min_duration = ol.get("min_duration_s")
+                if min_duration and measured["elapsed_s"] < min_duration:
+                    reasons.append(f"open-loop window {measured['elapsed_s']}s < min_duration_s {min_duration}")
+                return {
+                    "ok": not reasons,
+                    "decision": "REJECT" if reasons else None,
+                    "evidence_valid": True,
+                    "service_failure": max_growth is not None and growth > max_growth,
+                    "reason_code": "queue_growth" if max_growth is not None and growth > max_growth else "",
+                    "reason": "; ".join(reasons),
+                    "rate": float(rate),
+                    "n_requests": n_requests,
+                    "watermark": watermarks.get(op.get("primary_tier") or "capacity"),
+                    "watermarks": watermarks,
+                    "qualified_tiers": passed if not reasons else [],
+                    "result": _scalar_measurement_fields(measured),
+                }
+
+            s1, s1_windows = _measure_block()
+            tel = _gather_eval_telemetry(s1)
+            if s1.get("window_drains_ms"):
+                tel["window_drains_ms"] = list(s1.get("window_drains_ms") or [])
+            if wave_res is not None:
+                tel["wave_ms"] = wave_res["latency_ms"]
+                tel["best_wave_ms"] = best_wave
+            if not use_wm and s1["error_rate"] > float(self.slo_contract["max_error_rate"]):
+                _rollback_all(mark_server_dirty=needs_structural_restart)
+                failure = {
+                    "accepted": False,
+                    "apply_mode": apply_mode,
+                    "unit_test_passed": True,
+                    "byte_exact_passed": True,
+                    "gpu_eval_sec": round(time.monotonic() - t0, 2),
+                    "reject_reason": f"SLO violation: error_rate={s1['error_rate']} > 0",
+                    "eval_telemetry": tel,
+                }
+                return failure
+
+            if use_wm:
+                from redrsi_serve.run_spec import evaluate_window_block
+
+                def finish_without_promotion(measurement, label, reason, phase, sha="", *, outcome=None):
+                    outcome = outcome or {}
+                    status = label if label in ("INVALID", "ERROR", "ISOLATE") else "MEASURED"
+                    tel.update(trial_status=status, decision=label)
+                    # Attribute the verdict to the exact failing window, never a successful
+                    # repeat's median or the preceding closed-loop confirmation.
+                    index = outcome.get("failed_window")
+                    if index and phase != "open_loop":
+                        measurement = (s1_windows if phase == "primary" else s2_windows)[index - 1]
+                    measurement = dict(measurement)
+                    if "error_types" in outcome:
+                        measurement["error_types"] = outcome["error_types"]
+                    if measurement.get("errors") or status in ("INVALID", "ISOLATE"):
+                        for key in ("p50_ttft_ms", "p95_ttft_ms", "avg_tpot_ms", "p95_tpot_ms",
+                                    "e2e_p95_ms", "tier_goodput", "tier_pass_count"):
+                            measurement[key] = None
+                    record = _make_trial_record(measurement, status, label, reason, phase=phase)
+                    if phase == "open_loop":
+                        record["traffic_mode"] = "open_loop"
+                        record["offered_qps"] = measurement.get("request_rate")
+                        record["operating_point"]["requests"] = outcome.get("n_requests", measurement.get("plan_count"))
+                        record["n_repeats"] = 1
+                    for key in ("evidence_valid", "service_failure", "reason_code", "failed_window", "window_evidence"):
+                        if key in outcome:
+                            record[key] = outcome[key]
+                    if outcome.get("window_evidence"):
+                        windows = outcome["window_evidence"]
+                        record["n_repeats"] = len(windows)
+                        if all(type(item[k]) is int for item in windows for k in ("requests", "errors")):
+                            record["block_requests"] = sum(item["requests"] for item in windows)
+                            record["block_errors"] = sum(item["errors"] for item in windows)
+                    if label in ("REJECT", "INVALID", "ISOLATE"):
+                        record["feasible"] = False
+                    tel.update(service_failure=record["service_failure"], evidence_valid=record["evidence_valid"])
+                    record.update(confirmed_tiers=tel.get("confirmed_tiers", []),
+                                  tier_ref=tel.get("tier_ref", ""), git_commit=sha)
+                    tel["trial_record"] = record
+                    _rollback_all(mark_server_dirty=needs_structural_restart)
+                    return {
+                        "accepted": False, "trial_status": status, "decision": label,
+                        "apply_mode": apply_mode, "git_commit": sha,
+                        "unit_test_passed": True, "byte_exact_passed": True,
+                        "after_ms": measurement.get("latency_ms"),
+                        "after_tok_s": measurement.get("output_tok_s"),
+                        "gpu_eval_sec": round(time.monotonic() - t0, 2),
+                        "reject_reason": "" if label == "TIER_BEST" else f"{label}: {reason}",
+                        "eval_telemetry": tel,
+                    }
+
+                first = evaluate_window_block(s1_windows, op)
+                tel["watermark"] = first
+                tel["primary_windows"] = [_scalar_measurement_fields(w) for w in s1_windows]
+                if not first["qualified_tiers"]:
+                    return finish_without_promotion(s1, first["decision"], first["reason"], "primary", outcome=first)
+
+                self._eval_phase("independent_confirmation")
+                s2, s2_windows = _measure_block()
+                confirm = evaluate_window_block(s2_windows, op)
+                tel["confirmation"] = confirm
+                tel["confirmation_windows"] = [_scalar_measurement_fields(w) for w in s2_windows]
+                winners = set(first["qualified_tiers"]).intersection(confirm["qualified_tiers"])
+                if not winners:
+                    label = confirm["decision"] if confirm["decision"] in ("INVALID", "ERROR", "ISOLATE") else "REJECT"
+                    reason = "No tier reproduced in independent confirmation: " + confirm["reason"]
+                    return finish_without_promotion(s2, label, reason, "confirmation", outcome=confirm)
+
+                open_check = _open_loop_qualification(winners)
+                if open_check is not None:
+                    tel["open_loop_qualification"] = open_check
+                    winners.intersection_update(open_check["qualified_tiers"])
+                    if not winners:
+                        return finish_without_promotion(open_check["result"], open_check["decision"],
+                                                        open_check["reason"], "open_loop", outcome=open_check)
+
+                tel["confirmed_tiers"] = sorted(winners)
+                tel["change_digest"] = req.normalized_fingerprint()
+                tel["champion_measurement"] = _scalar_measurement_fields(s2)
+                if (op.get("primary_tier") or "capacity") not in winners:
+                    # The secondary win must be recoverable without advancing HEAD or the live service.
+                    self._eval_phase("archive_tier_best")
+                    sha, ref = self._archive_tier_candidate(req, sources_map, previous_commit)
+                    tel["tier_ref"] = ref
+                    reason = "Independent tier improvement: " + ", ".join(sorted(winners))
+                    return finish_without_promotion(s2, "TIER_BEST", reason, "confirmation", sha)
+
+                tel.update(trial_status="MEASURED", decision="ADOPT")
+                tel["trial_record"] = _make_trial_record(
+                    s2, "MEASURED", "ADOPT", confirm["reason"], phase="confirmation"
+                )
+                tel["trial_record"]["confirmed_tiers"] = tel["confirmed_tiers"]
+                result = _commit_candidate(s2["latency_ms"], s2["output_tok_s"])
+                tel["trial_record"]["git_commit"] = result["git_commit"]
+                return result
+
+            cand_ms = s1["latency_ms"]
+            cand_tok_s = s1["output_tok_s"]
+            threshold_ms = current_best_ms / (1.0 + min_gain_pct / 100.0)
+
+            if cand_ms <= threshold_ms:
+                return _commit_candidate(cand_ms, cand_tok_s)
 
             _rollback_all(mark_server_dirty=needs_structural_restart)
             delta_pct = ((current_best_ms - cand_ms) / current_best_ms) * 100.0
             dead_note = f" | {tel['dead_code_warning']}" if tel.get("dead_code_warning") else ""
             return {
                 "accepted": False,
+                "trial_status": "MEASURED",
+                "decision": "REJECT",
                 "apply_mode": apply_mode,
                 "unit_test_passed": True,
                 "byte_exact_passed": True,
@@ -799,7 +1044,43 @@ class EngineHotSwapMixin:
                 "reject_reason": f"Runtime exception ({'rollback incomplete' if rollback_error else 'rolled back'}): {str(exc)[:180]}",
                 "eval_telemetry": {"diagnostics": self.failure_diagnostics(), "rollback_error":rollback_error,
                                    "recovery_required":self._server_dirty},
+                "trial_status": "ERROR",
+                "decision": "ERROR",
             }
+
+    def _archive_tier_candidate(self, req, sources, previous_commit):
+        """Keep a reachable source + launch snapshot using a private index and detached commit."""
+        with tempfile.TemporaryDirectory(prefix="redrsi-tier-") as tmp:
+            env = dict(os.environ, GIT_INDEX_FILE=str(pathlib.Path(tmp) / "index"),
+                       GIT_LITERAL_PATHSPECS="1")
+
+            def git(*args, data=None):
+                proc = subprocess.run(["git", *args], cwd=self.engine_dir, env=env,
+                                      input=data, capture_output=True, check=True)
+                return proc.stdout.decode().strip()
+
+            parent = git("rev-parse", "--verify", "HEAD")
+            if not previous_commit or not parent.startswith(previous_commit):
+                raise RuntimeError("Accepted HEAD changed during tier qualification")
+            git("read-tree", parent)
+            if sources:
+                git("add", "--", *sorted(sources))
+            snapshots = {
+                "orsi_accepted_launch.json": self.launch_cfg,
+                "orsi_accepted_stage_overrides.json": {
+                    "prefill": self.prefill_overrides, "decode": self.decode_overrides,
+                    "env": self.env_overrides,
+                },
+            }
+            for filename, value in snapshots.items():
+                raw = (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode()
+                blob = git("hash-object", "-w", "--stdin", data=raw)
+                git("update-index", "--add", "--cacheinfo", "100644", blob, filename)
+            tree = git("write-tree")
+            sha = git("commit-tree", tree, "-p", parent, "-m", f"Independent tier win {req.req_id}")
+            ref = "refs/orsi/tier-bests/" + sha
+            git("update-ref", ref, sha)
+            return sha, ref
 
     def _git_commit_accepted(self, req: PatchRequest, tok_s: float) -> str:
         # The evaluator owns an isolated worktree. Never absorb bytecode,

@@ -222,6 +222,118 @@ class CentralGPUScheduler:
                                               add_busy_s=time.monotonic()-started)
                 self._publish_queue()
 
+    # ------------------------------------------------------------------
+    # Champion drift retest (§4.4.8②): runs between dispatches under the same lock
+    # ------------------------------------------------------------------
+
+    def _drift_retest_trigger(self) -> str:
+        op = self.board.operating_point
+        if not op or not self.board.run_spec:
+            return ""
+        requested = self.board.consume_drift_retest_request()
+        if requested:
+            return requested
+        gates = self.board.run_spec.get("gates") or {}
+        backstop = int(gates.get("drift_backstop_trials") or 100)
+        if backstop > 0 and int(getattr(self.board, "_drift_backstop_counter", 0)) >= backstop:
+            return f"backstop:{backstop}_trials"
+        return ""
+
+    def _maybe_drift_retest(self) -> None:
+        """Triggered three-window full retest of the frozen champion; never counted as ADOPT."""
+        if self._stop_ev.is_set():
+            return
+        op = self.board.operating_point
+        if not op or self.board.promotion_blocked:
+            return
+        trigger = self._drift_retest_trigger()
+        if not trigger:
+            return
+        from redrsi_serve.run_spec import compute_watermark, snapshot_from_measurement
+        with self._gpu_mutex:
+            started = time.monotonic()
+            if self._idle_started is not None:
+                self._no_ready_total_sec += started - self._idle_started
+                self._idle_started = None
+            self.board.set_gpu_lock_state(
+                locked=True, holder="scheduler", stage="drift_retest",
+                ready_queue_depth=self._ready_q.qsize(),
+            )
+            champion_commit = str(self.board.current_commit or "")
+            champion_snapshot = dict(op.get("champion_snapshot") or {})
+            champion_drain = champion_snapshot.get("drain_ms")
+            windows: List[Dict[str, Any]] = []
+            failure = ""
+            try:
+                for i in range(3):
+                    windows.append(self.engine._run_speed_once())
+            except Exception as exc:
+                failure = f"{type(exc).__name__}: {exc}"
+            finally:
+                self.board.set_gpu_lock_state(
+                    locked=False, holder="", stage="idle", target_scope="",
+                    ready_queue_depth=self._ready_q.qsize(),
+                    add_busy_s=time.monotonic() - started,
+                )
+            record: Dict[str, Any] = {
+                "ts": round(time.time(), 2),
+                "trigger": trigger,
+                "n_windows": len(windows),
+                "window_drains_ms": [w.get("latency_ms") for w in windows],
+                "drift_threshold": op.get("drift_threshold"),
+                "champion_commit": champion_commit,
+                "champion_drain_ms": champion_drain,
+            }
+            if failure or len(windows) != 3 or str(self.board.current_commit or "") != champion_commit:
+                record.update(verdict="invalid", reason=failure or "version changed during retest; discarded and requeued")
+                if not failure and str(self.board.current_commit or "") != champion_commit:
+                    self.board.request_drift_retest("version_changed_during_retest")
+                self.board.promotion_blocked = True
+                self.board.record_drift_retest(record)
+                return
+            from redrsi_serve.run_spec import inspect_window_failures
+            failure = inspect_window_failures(windows, dict(op, n_repeats=3))
+            if failure:
+                verdict = {"INVALID": "invalid", "ISOLATE": "isolate", "REJECT": "alarm"}[failure["decision"]]
+                record.update(verdict=verdict, reason=failure["reason"], window_evidence=failure["window_evidence"])
+                self.board.promotion_blocked = True
+                self.board.record_drift_retest(record)
+                return
+            window_wms = [compute_watermark(w, op["effective_slo"], tier=op.get("primary_tier")) for w in windows]
+            record["window_viols"] = [wm.get("viol") for wm in window_wms]
+            from redrsi_serve.run_spec import combine_repeat_measurements
+            median_window = combine_repeat_measurements(windows)
+            median_drain = median_window.get("latency_ms")
+            drift_pct: Optional[float] = None
+            if isinstance(champion_drain, (int, float)) and champion_drain > 0 and isinstance(median_drain, (int, float)):
+                drift_pct = round((float(median_drain) - float(champion_drain)) / float(champion_drain) * 100.0, 4)
+            record["median_drain_ms"] = median_drain
+            record["drift_pct"] = drift_pct
+            wm_med = compute_watermark(median_window, op.get("effective_slo") or {}, tier=op.get("primary_tier"))
+            record["viol"] = wm_med.get("viol")
+            threshold = float(op.get("drift_threshold") or 3.0)
+            failed_window_idx = [i for i, wm in enumerate(window_wms) if not wm.get("feasible")]
+            hard_fail = (not bool(wm_med.get("feasible"))) or bool(failed_window_idx)
+            if (drift_pct is not None and abs(drift_pct) > threshold) or hard_fail:
+                reason = (
+                    "champion drift exceeds drift_threshold" if drift_pct is not None and abs(drift_pct) > threshold
+                    else f"champion hard constraint failed in retest window(s) {failed_window_idx or 'median'}"
+                )
+                record.update(verdict="alarm", reason=reason)
+                self.board.promotion_blocked = True
+                self.board.record_drift_retest(record)
+                return
+            # No drift: atomically refresh champion snapshot with the median of the three windows.
+            # This is calibration, not an ADOPT: watermark_mode/tier_bests/commit are unchanged.
+            from redrsi_serve.run_spec import refresh_champion_from_retest
+            refresh_champion_from_retest(op, median_window)
+            op["last_drift_retest_ts"] = record["ts"]
+            op["champion_watermark_after_retest"] = snapshot_from_measurement(median_window)
+            record.update(verdict="calibrated", reason="median of three full windows refreshed champion metrics")
+            self.board.set_operating_point(op)
+            self.board.reset_drift_backstop_counter()
+            self.board.record_drift_retest(record)
+
     def start(self) -> None:
         self._gpu_thread.start()
 
@@ -629,6 +741,7 @@ class CentralGPUScheduler:
             if stop_now:
                 break
             self._maybe_profile()
+            self._maybe_drift_retest()
             ready_wait_started = time.monotonic()
             try:
                 item = self._next_ready_item()
@@ -649,6 +762,20 @@ class CentralGPUScheduler:
             self._active_item = item
             dispatch_started = time.monotonic()
             self._event('started', item, queue_wait_sec=dispatch_started-item.queued_at)
+            if self.board.promotion_blocked and item.kind != 'operator_probe':
+                rec = self.board.record_attempt(
+                    req, accepted=False, apply_mode="precheck_reject",
+                    reject_reason=(
+                        "Promotion blocked: drift alarm / INVALID retry checkpoint is active; "
+                        "recalibrate the champion before any further ADOPT"
+                    ),
+                )
+                fut.set_result(rec)
+                if item.priority == 2:
+                    with self._seq_lock:
+                        self._cold_in_flight = max(0, self._cold_in_flight - 1)
+                self._completed_dispatch(item, dispatch_started)
+                continue
             if item.kind=='operator_probe':
                 try:
                     self._execute_probe(item)
@@ -693,6 +820,13 @@ class CentralGPUScheduler:
 
                 with self._gpu_mutex:
                     lock_started = time.monotonic()
+                    # The engine reads the canonical board objects for the watermark gate.
+                    self.engine.operating_point = self.board.operating_point
+                    if getattr(self.engine, "run_spec", None) is None and self.board.run_spec is not None:
+                        self.engine.run_spec = self.board.run_spec
+                    if not getattr(self.engine, "slo_targets", None) and self.board.run_spec is not None:
+                        from redrsi_serve.run_spec import derive_slo_targets
+                        self.engine.slo_targets = derive_slo_targets(self.board.run_spec)
                     self.board.update_agent_status(req.agent_id, req.role, "testing_on_gpu", req.hypothesis, req.target_scope)
                     self.board.set_gpu_lock_state(
                         locked=True,
@@ -712,20 +846,46 @@ class CentralGPUScheduler:
                     if res.get("accepted") and res.get("probe_ms"):
                         self.board.best_probe_ms = float(res["probe_ms"])
                     measured_eval_s = float(res.get("gpu_eval_sec") or 0.0)
-                    rec = self.board.record_attempt(
-                        req,
-                        accepted=bool(res["accepted"]),
-                        apply_mode=str(res["apply_mode"]),
-                        after_ms=res.get("after_ms"),
-                        after_tok_s=res.get("after_tok_s"),
-                        byte_exact_passed=bool(res.get("byte_exact_passed")),
-                        unit_test_passed=bool(res.get("unit_test_passed", True)),
-                        gpu_eval_sec=measured_eval_s,
-                        reject_reason=str(res.get("reject_reason") or ""),
-                        git_commit=str(res.get("git_commit") or ""),
-                        updated_launch=res.get("updated_launch"),
-                        eval_telemetry=res.get("eval_telemetry"),
-                    )
+                    trial_status = str(res.get("trial_status") or tel.get("trial_status") or "")
+                    decision_label = str(res.get("decision") or tel.get("decision") or "")
+                    if trial_status == "INVALID":
+                        # §4.4.5: instrument-side failure.  Not a reject, no negative KB,
+                        # no no-adopt count; only the per-candidate retry budget is charged.
+                        rec = self.board.record_invalid_attempt(
+                            req,
+                            apply_mode=str(res["apply_mode"]),
+                            reject_reason=str(res.get("reject_reason") or "INVALID measurement"),
+                            eval_telemetry=tel,
+                            gpu_eval_sec=measured_eval_s,
+                        )
+                    else:
+                        rec = self.board.record_attempt(
+                            req,
+                            accepted=bool(res["accepted"]),
+                            apply_mode=str(res["apply_mode"]),
+                            after_ms=res.get("after_ms"),
+                            after_tok_s=res.get("after_tok_s"),
+                            byte_exact_passed=bool(res.get("byte_exact_passed")),
+                            unit_test_passed=bool(res.get("unit_test_passed", True)),
+                            gpu_eval_sec=measured_eval_s,
+                            reject_reason=str(res.get("reject_reason") or ""),
+                            git_commit=str(res.get("git_commit") or ""),
+                            updated_launch=res.get("updated_launch"),
+                            eval_telemetry=res.get("eval_telemetry"),
+                            trial_status=trial_status or None,
+                            decision=decision_label or None,
+                            trial_record=tel.get("trial_record"),
+                        )
+                    if rec.status not in ("INVALID", "ISOLATE"):
+                        self.board._advance_drift_backstop_counter()
+                    od = self.board.operating_point or {}
+                    wdrains = tel.get("window_drains_ms") or []
+                    if (rec.status not in ("INVALID", "ISOLATE") and not tel.get("service_failure")
+                            and od and len(wdrains) >= 2 and od.get("cv_run") is not None):
+                        from redrsi_serve.run_spec import coefficient_of_variation_pct
+                        w_cv = coefficient_of_variation_pct(wdrains)
+                        if w_cv is not None and float(od.get("cv_run") or 0) > 0 and w_cv > 2.0 * float(od["cv_run"]):
+                            self.board.request_drift_retest("cv_run_window_2x")
                     if rec.accepted:
                         print(
                             f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Trial #{rec.seq_id} ACCEPTED] "
@@ -733,6 +893,11 @@ class CentralGPUScheduler:
                             f"{rec.after_tok_s} tok/s ({rec.speedup_pct:+.2f}%) | scope={rec.target_scope}",
                             flush=True,
                         )
+                    elif rec.decision == "TIER_BEST":
+                        print(f"[RedRSI-Serve] [Trial #{rec.seq_id} TIER_BEST] "
+                              f"{tel['confirmed_tiers']} saved at {tel['tier_ref']}", flush=True)
+                    elif rec.status in ("INVALID", "ISOLATE"):
+                        print(f"[RedRSI-Serve] [Trial #{rec.seq_id} {rec.status}] {rec.reject_reason[:160]}", flush=True)
                     else:
                         short_rej = str(rec.reject_reason or "").splitlines()[0][:120]
                         print(
@@ -740,7 +905,8 @@ class CentralGPUScheduler:
                             f"role={rec.role} mode={rec.apply_mode} ({rec.gpu_eval_sec:.1f}s) | {short_rej}",
                             flush=True,
                         )
-                    if self.evolver is not None:
+                    if (self.evolver is not None and rec.status not in ("INVALID", "ISOLATE")
+                            and rec.decision != "TIER_BEST"):
                         try:
                             self.evolver.record_attempt_outcome(
                                 agent_id=req.agent_id,
@@ -753,6 +919,7 @@ class CentralGPUScheduler:
                                 eval_telemetry=rec.eval_telemetry,
                                 current_commit=self.board.current_commit,
                                 stage_waterfall=(self.board.profiler_report or {}).get("stage_waterfall"),
+                                operating_point=self.board.operating_point_summary() if self.board.operating_point else None,
                             )
                             self.board.workflow_evolution = self.evolver.summary_dict()
                         except Exception:

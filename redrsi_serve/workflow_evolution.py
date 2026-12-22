@@ -59,6 +59,8 @@ class WorkflowAndFleetEvolver:
         self.retired_roles: Dict[str, Dict[str, Any]] = {}  # role -> {ts, commit, reason}
         self.evolution_events: List[Dict[str, Any]] = []
         self._last_autoscale_ts: float = 0.0
+        # 红藤 3.0 §5.1: the current OperatingPoint is an additional fleet-evolution input.
+        self.last_operating_point: Optional[Dict[str, Any]] = None
 
     # ------------------------------------------------------------------
     # Persistence & Snapshot
@@ -76,6 +78,7 @@ class WorkflowAndFleetEvolver:
                 "synergy_clues": list(self.synergy_clues[-10:]),
                 "retired_roles": dict(self.retired_roles),
                 "recent_events": list(self.evolution_events[-20:]),
+                "operating_point_context": dict(self.last_operating_point or {}) if self.last_operating_point else None,
             }
 
     def _persist_unlocked(self) -> None:
@@ -235,9 +238,12 @@ class WorkflowAndFleetEvolver:
         eval_telemetry: Optional[Dict[str, Any]],
         current_commit: str,
         stage_waterfall: Optional[Dict[str, Any]] = None,
+        operating_point: Optional[Dict[str, Any]] = None,
     ) -> None:
         tel = eval_telemetry or {}
         with self._lock:
+            if operating_point:
+                self.last_operating_point = dict(operating_point)
             st = self.agent_stats.setdefault(agent_id, {"role": role})
             st["consecutive_preflight_blocks"] = 0
             if int(st.get("precision_rounds_left") or 0) > 0:
@@ -363,6 +369,19 @@ class WorkflowAndFleetEvolver:
         if py_hot:
             scores["model_layer"] += 10.0
 
+        # 红藤 3.0 §5.1: the operating point is an extra fleet-evolution input.  The mapping
+        # from working-point context to roles is intentionally left to this evolver; it is
+        # surfaced in every demand reason rather than hard-coded as a fixed policy.
+        op_ctx = board_dict.get("operating_point") or {}
+        if op_ctx:
+            context_note = (
+                f" | working point C={op_ctx.get('client_concurrency')} "
+                f"W={op_ctx.get('serving_width')} mode={op_ctx.get('watermark_mode')} "
+                f"viol={op_ctx.get('viol')} g={op_ctx.get('g')}%"
+            )
+            for role_name in reasons:
+                reasons[role_name] = reasons[role_name] + context_note
+
         ranked = sorted(
             [(r, round(sc, 2), reasons[r]) for r, sc in scores.items() if sc > 0.0],
             key=lambda x: x[1],
@@ -386,6 +405,9 @@ class WorkflowAndFleetEvolver:
 
         actions_taken: List[str] = []
         full = board.full_dict()
+        operating_point = full.get("operating_point") or {}
+        if operating_point:
+            self.last_operating_point = board.operating_point_summary() if hasattr(board, "operating_point_summary") else operating_point
         current_commit = str(full.get("current_commit") or "")
         is_1p1d = "1P1D" in str(full.get("topology_summary") or "")
         arch_summary = (((board.model_introspection or {}).get("arch_summary")) or {})
