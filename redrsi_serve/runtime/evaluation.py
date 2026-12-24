@@ -584,7 +584,6 @@ class EngineEvaluationMixin:
         samples_path = self._write_request_samples(client_info)
         result = {
             "latency_ms": round(dt * 1000.0, 2),
-            "elapsed_s": dt,
             "drain_sec": round(dt, 3),
             "qps": qps,
             "qps_per_card": round(qps / max(1, width), 6),
@@ -619,10 +618,6 @@ class EngineEvaluationMixin:
             "client_telemetry":client_info,
             "window_start_ts":started_ts,"window_end_ts":finished_ts,
         }
-        targets = getattr(self, "slo_targets", None) or {}
-        if isinstance(targets, dict) and str(targets.get("objective") or "").lower() == "goodput":
-            from redrsi_serve.run_spec import compute_tier_goodput
-            result.update(compute_tier_goodput(client_info.get("request_samples") or [], targets.get("effective_slo") or {}, dt))
         if self.engine_kind=='sglang':
             try:
                 result['worker_observation']=observe_sglang_workers(getattr(self,'_active_log_paths',[]),started_ts,finished_ts,
@@ -677,34 +672,6 @@ class EngineEvaluationMixin:
             return result
         result=self._run_speed_subset(self.golden_speed_inputs, concurrency=self.speed_concurrency)
         self.latest_full_workload_observation=result.get('worker_observation')
-        return result
-
-    def _run_open_loop_once(self, request_rate: float, inputs: List[List[int]], output_len: Optional[int] = None) -> Dict[str, Any]:
-        """Fixed-arrival open-loop qualification window (design §3.5).
-
-        Scheduler-qualified use is on-demand: callers decide when an admitted candidate needs
-        the open arrival check.  Table schedules are precomputed; TTFT is measured from the
-        planned arrival time, including emission lag and queueing.
-        """
-        from redrsi_serve.async_benchmark import run_open_loop_requests
-        width = self._current_serving_width()
-        model_id = self._served_model_id()
-        req_timeout = 900 if self.workload_mode == "offline" else 360
-        result = asyncio.run(run_open_loop_requests(
-            inputs, float(request_rate), self.port, self.engine_kind, model_id,
-            timeout=req_timeout, output_len=int(output_len or self.speed_output_len),
-            ignore_eos=bool(getattr(self, "ignore_eos", True)),
-        ))
-        result["samples_path"] = self._write_request_samples(result)
-        result["serving_width"] = width
-        result["qps_per_card"] = round(float(result.get("qps") or 0.0) / max(1, width), 6)
-        targets = getattr(self, "slo_targets", None) or {}
-        if isinstance(targets, dict) and str(targets.get("objective") or "").lower() == "goodput":
-            from redrsi_serve.run_spec import compute_tier_goodput
-            result.update(compute_tier_goodput(
-                result.get("request_samples") or [], targets.get("effective_slo") or {},
-                result["elapsed_s"],
-            ))
         return result
 
     # ------------------------------------------------ All-Node Hot-Swap & Fast Eval
