@@ -1,7 +1,7 @@
 diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_cache/memory_pool.py
 --- a/python/sglang/srt/mem_cache/memory_pool.py
 +++ b/python/sglang/srt/mem_cache/memory_pool.py
-@@ -88,3 +88,34 @@ class ReqToTokenPool:
+@@ -88,3 +88,34 @@
      def available_size(self):
          return len(self.free_slots)
  
@@ -15,7 +15,7 @@ diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_
 +        )
 +
 +    def orsi_expand_in_place(self, new_size: int) -> dict:
-+        """Dynamically expand request-to-token index table in GPU HBM (<5ms, 0s weight reload)."""
++        """Dynamically expand request-to-token index table in HBM (<5ms, 0s weight reload)."""
 +        target = int(new_size)
 +        if target <= int(self.size):
 +            return {"expanded": False, "old_size": int(self.size), "new_size": int(self.size)}
@@ -39,7 +39,7 @@ diff --git a/python/sglang/srt/mem_cache/memory_pool.py b/python/sglang/srt/mem_
 diff --git a/python/sglang/srt/model_executor/graph_shared_output.py b/python/sglang/srt/model_executor/graph_shared_output.py
 --- a/python/sglang/srt/model_executor/graph_shared_output.py
 +++ b/python/sglang/srt/model_executor/graph_shared_output.py
-@@ -31,1 +31,13 @@ class GraphSharedOutput:
+@@ -31,1 +31,13 @@
 +    # [RedRSI-Serve Native Hot-Reload: GraphSharedOutput Dynamic Row Expansion]
 +    def orsi_expand_in_place(self, new_max_rows: int) -> None:
 +        target = int(new_max_rows)
@@ -53,17 +53,48 @@ diff --git a/python/sglang/srt/model_executor/graph_shared_output.py b/python/sg
      def get_logits_buffer(self, vocab_size: int, *, rows: int) -> torch.Tensor:
 +        if rows > self.max_rows:
 +            self.orsi_expand_in_place(rows)
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -1359,3 +1359,12 @@
+-    def _should_defer_prefill(self) -> bool:
++    def _should_defer_prefill(self, running_batch=None) -> bool:
+         if self._prefill_decode_interval_remaining == 0:
+             return False
++        # [RedRSI-Serve Base-Opt: Backlog-Aware Prefill Admission]
++        if (
++            running_batch is not None
++            and not getattr(self, 'require_mlp_sync', False)
++            and getattr(self, 'waiting_queue', None)
++            and len(running_batch.reqs) < getattr(self, 'max_running_requests', 0) // 2
++        ):
++            self._prefill_decode_interval_remaining = 0
++            return False
+diff --git a/python/sglang/srt/layers/sampler.py b/python/sglang/srt/layers/sampler.py
+--- a/python/sglang/srt/layers/sampler.py
++++ b/python/sglang/srt/layers/sampler.py
+@@ -68,1 +68,10 @@
++        # [RedRSI-Serve Base-Opt: Greedy Argmax Fast-Path]
++        if (
++            getattr(sampling_info, 'is_all_greedy', False)
++            and not return_logprob
++            and not getattr(sampling_info, 'has_custom_logit_processor', False)
++            and getattr(sampling_info, 'penalizer_orchestrator', None) is None
++            and getattr(sampling_info, 'vocab_mask', None) is None
++        ):
++            return torch.argmax(logits, dim=-1).to(torch.int32)
+         logits = logits.contiguous()
 diff --git a/python/sglang/srt/arg_groups/model_path_hook.py b/python/sglang/srt/arg_groups/model_path_hook.py
 --- a/python/sglang/srt/arg_groups/model_path_hook.py
 +++ b/python/sglang/srt/arg_groups/model_path_hook.py
-@@ -42,1 +42,2 @@ def apply_model_path_hooks(cfg):
+@@ -42,1 +42,2 @@
 -    if cfg.weight_cache_mode != "off" and cfg.speculative_algorithm is not None:
 +    # [RedRSI-Serve Native Hot-Reload: WeightCache Client + Speculative Draft Fallback]
 +    if cfg.weight_cache_mode == "daemon" and cfg.speculative_algorithm is not None:
 diff --git a/python/sglang/srt/weight_cache/ipc_loader.py b/python/sglang/srt/weight_cache/ipc_loader.py
 --- a/python/sglang/srt/weight_cache/ipc_loader.py
 +++ b/python/sglang/srt/weight_cache/ipc_loader.py
-@@ -115,2 +115,6 @@ class IpcModelLoader:
+@@ -115,2 +115,6 @@
              if result.get("status") != "ok":
                  daemon_config = result.get("daemon_config", {})
 +                # [RedRSI-Serve Native Hot-Reload: Draft/Topology Mismatch Graceful Client Fallback]

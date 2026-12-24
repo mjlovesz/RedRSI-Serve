@@ -140,6 +140,7 @@ ROLE_WRITE_ACLS: Dict[str, Dict[str, Any]] = {
             "**/*cudagraph*.py",
             "**/*aclgraph*.py",
             "**/*npugraph*.py",
+            "**/sglang_kunlun/hooks/model_executor/**/*.py",
         ],
     },
     "comm_compile": {
@@ -169,6 +170,9 @@ ROLE_WRITE_ACLS: Dict[str, Dict[str, Any]] = {
             "**/*cudagraph*.py",
             "**/*aclgraph*.py",
             "**/*npugraph*.py",
+            "**/sglang_kunlun/distributed/**/*.py",
+            "**/sglang_kunlun/distributed/*.py",
+            "**/sglang_kunlun/hooks/distributed/**/*.py",
         ],
     },
     "model_layer": {
@@ -191,6 +195,10 @@ ROLE_WRITE_ACLS: Dict[str, Dict[str, Any]] = {
             "**/model_executor/forward_batch*.py",
             "**/model_executor/*model_runner*.py",
             "**/worker/*model_runner*.py",
+            "**/sglang_kunlun/models/**/*.py",
+            "**/sglang_kunlun/hooks/models/**/*.py",
+            "**/sglang_kunlun/layers/sampler*.py",
+            "**/sglang_kunlun/hooks/layers/sampler*.py",
         ],
     },
     "kernel_attn": {
@@ -212,6 +220,11 @@ ROLE_WRITE_ACLS: Dict[str, Dict[str, Any]] = {
             "**/ops/*fla*.py",
             "**/ops/*rotary*.py",
             "**/*rotary_embedding*.py",
+            "**/sglang_kunlun/kernels/**/*.py",
+            "**/sglang_kunlun/kernels/*.py",
+            "**/sglang_kunlun/hooks/layers/attention/**/*.py",
+            "**/sglang_kunlun/layers/attention/**/*.py",
+            "**/hardware_backend/xpu/**/*.py",
         ],
     },
     "kernel_moe": {
@@ -235,6 +248,11 @@ ROLE_WRITE_ACLS: Dict[str, Dict[str, Any]] = {
             "**/ops/*moe*.py",
             "**/ops/*topk*.py",
             "**/ops/*gemm*.py",
+            "**/sglang_kunlun/kernels/**/*.py",
+            "**/sglang_kunlun/kernels/*.py",
+            "**/sglang_kunlun/hooks/layers/moe/**/*.py",
+            "**/sglang_kunlun/hooks/layers/quantization/**/*.py",
+            "**/sglang_kunlun/hooks/layers/linear*.py",
         ],
     },
     "kernel_norm": {
@@ -324,6 +342,14 @@ _FOREIGN_VENDOR_TOKENS: Dict[str, Tuple[str, ...]] = {
     "nvidia": ("rocm", "_hip", "aiter", "npu", "ascend", "mindie", "modelslim", "xpu", "musa"),
     "ascend": ("rocm", "_hip", "aiter", "trtllm", "flashinfer", "cutlass", "xpu", "musa"),
     "rocm": ("npu", "ascend", "mindie", "modelslim", "trtllm", "xpu", "musa"),
+    # PPU-ZW810E runs SGLang through a CUDA-compat layer (torch.cuda + flashinfer +
+    # cutlass + deep_gemm are all valid), so only truly foreign vendor tokens are
+    # excluded.  `xpu`/`torch.xpu` here refers to Intel-style XPU, not PPU, and is
+    # dead code on PPU nodes -> filtered.
+    "ppu": ("rocm", "_hip", "aiter", "npu", "ascend", "mindie", "modelslim", "musa"),
+    # Kunlunxin XPU (`P800` via `sglang-kunlun` + `torch_xmlir` + `BKCL`): exclude
+    # non-Kunlun vendor directories while keeping `xpu` and `sglang_kunlun` editable.
+    "kunlun": ("rocm", "_hip", "aiter", "npu", "ascend", "mindie", "modelslim", "trtllm", "flashinfer", "cutlass", "musa"),
 }
 
 

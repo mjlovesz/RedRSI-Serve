@@ -287,6 +287,13 @@ def _recapture_decode_graph_cleanly(mr: Any, scheduler: Optional[Any] = None) ->
         return False
     decode = getattr(mr, 'decode_cuda_graph_runner', None)
     eager = getattr(mr, 'eager_runner', None)
+    _sa = getattr(mr, "server_args", None)
+    if str(getattr(_sa, "attention_backend", "") or "") == "kunlun":
+        if decode is not None and decode is not eager:
+            # Preserve boot-captured Kunlun XPU decode graph in-place so repeated
+            # torch_xmlir / BKCL graph destroy+recapture never corrupts XPU graph memory.
+            _LAST_GRAPH_STAGES = ["kunlun_decode_graph_preserved"]
+            return False
     want_disabled = False
     try:
         from sglang.srt.runtime_context import get_exec

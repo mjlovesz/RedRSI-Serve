@@ -1,12 +1,9 @@
 diff --git a/vllm/entrypoints/openai/api_server.py b/vllm/entrypoints/openai/api_server.py
 --- a/vllm/entrypoints/openai/api_server.py
 +++ b/vllm/entrypoints/openai/api_server.py
-@@ -1,4 +1,12 @@
+@@ -1,4 +1,9 @@
  # SPDX-License-Identifier: Apache-2.0
 +# [RedRSI-Serve Hot-Swap Runtime Adaptation]
-+# Attaches authenticated `/orsi/control` collective RPC route when `OPEN_RSI_CONTROL_TOKEN` is set,
-+# enabling Tier-1 out-of-graph worker symbol refresh (<0.2s) and Tier-2 in-place `@CustomOp.register`
-+# rebinding + selective `CUDAGraphWrapper` recapture (~5-10s) via `redrsi_serve.vllm_worker_extension.RSIWorkerExtension`.
 +import os as _redrsi_os
  def build_app(args):
      app = _upstream_build_app(args)
@@ -14,3 +11,26 @@ diff --git a/vllm/entrypoints/openai/api_server.py b/vllm/entrypoints/openai/api
 +        from redrsi_serve.vllm_entrypoint import attach_control
 +        app = attach_control(app)
      return app
+diff --git a/vllm/v1/core/sched/output.py b/vllm/v1/core/sched/output.py
+--- a/vllm/v1/core/sched/output.py
++++ b/vllm/v1/core/sched/output.py
+@@ -42,2 +42,10 @@
+     @classmethod
+     def from_request(cls, request: Request, block_ids: tuple[list[int], ...]) -> "NewRequestData":
++        # [RedRSI-Serve Base-Opt: Text-Only Multimodal Deep-Copy Bypass]
++        if not getattr(request, 'mm_features', None):
++            return cls(
++                req_id=request.request_id, prompt_token_ids=request.prompt_token_ids,
++                mm_kwargs=[], mm_hashes=[], mm_positions=[],
++                sampling_params=request.sampling_params, block_ids=block_ids,
++                num_computed_tokens=request.num_computed_tokens, lora_request=request.lora_request,
++            )
+diff --git a/vllm/v1/sample/ops/topk_topp_sampler.py b/vllm/v1/sample/ops/topk_topp_sampler.py
+--- a/vllm/v1/sample/ops/topk_topp_sampler.py
++++ b/vllm/v1/sample/ops/topk_topp_sampler.py
+@@ -85,1 +85,5 @@
+ def apply_top_k_top_p(logits: torch.Tensor, k: Optional[torch.Tensor], p: Optional[torch.Tensor]) -> torch.Tensor:
++    # [RedRSI-Serve Base-Opt: Direct Top-K Threshold Masking]
++    if k is not None and p is None and k.numel() == 1 and 0 < int(k.item()) <= 64:
++        top_vals, _ = torch.topk(logits, int(k.item()), dim=-1)
++        return logits.masked_fill(logits < top_vals[:, -1:], float('-inf'))

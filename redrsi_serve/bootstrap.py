@@ -16,6 +16,31 @@ import urllib.error
 from redrsi_serve.board import FileEdit, PatchRequest, verify_role_write_acl_and_hygiene
 from redrsi_serve.investigator import InvestigationToolbox
 
+# Launch keys that decide whether the model/checkpoint can be interpreted and loaded
+# correctly (quantization scheme, dtype, MoE kernel family, served identity, TP/EP
+# topology). These are NOT performance tuning overrides: the safe-boot ladder must
+# strip only *performance* knobs (mem_fraction, chunked_prefill, cuda-graph sizes,
+# speculative decoding, ...) and never fall back to a different weight interpretation.
+# Dropping `quantization` here makes SGLang auto-select compressed-tensors for an
+# int-quantized checkpoint, which on PPU/sailified sgl_kernel calls the unregistered
+# `int8_scaled_mm` op and crashes bring-up. Keep these across __reset_overrides__.
+BOOT_LOAD_CRITICAL_KEYS = frozenset({
+    "quantization", "quantization_config", "dtype", "torch_dtype",
+    "moe_runner_backend", "moe_a2a_backend", "moe_dense_tp_size",
+    "served_model_name", "enable_dp_lm_head", "disable_shared_experts_fusion",
+    "model_path", "trust_remote_code",
+})
+
+
+def _reset_overrides_preserving_load_critical(engine):
+    """Clear performance overrides for safe-boot while retaining model-load semantics."""
+    overrides = getattr(engine, "initial_launch_overrides", None)
+    if not isinstance(overrides, dict):
+        return
+    preserved = {k: v for k, v in overrides.items() if k in BOOT_LOAD_CRITICAL_KEYS}
+    overrides.clear()
+    overrides.update(preserved)
+
 
 def next_native_topology(engine, schema, error):
     """Try another native partition after alignment failure, preserving all devices.
@@ -345,7 +370,7 @@ def initialize_with_recovery(engine, llm, board, max_repairs=8, resume_evidence=
                     fb_label, fb_updates = fb
                     clean_u = dict(fb_updates)
                     if clean_u.pop('__reset_overrides__', False):
-                        engine.initial_launch_overrides.clear()
+                        _reset_overrides_preserving_load_critical(engine)
                     engine.initial_launch_overrides.update(clean_u)
                     attempts[-1]['minimal_safe_boot_trial'] = {'step': fb_label, 'launch_updates': clean_u}
                     (adir / 'minimal_safe_boot_trial.json').write_text(json.dumps({

@@ -35,6 +35,7 @@ from redrsi_serve.board import (
     compute_roofline_bounds,
     introspect_model_and_engine,
 )
+from redrsi_serve.base_optimizations import apply_base_engine_optimizations
 from redrsi_serve.diagnostics import summarize_log
 from redrsi_serve.engine_taxonomy import (
     SGLANG_TIER0_HOT_FAST_KEYS,
@@ -71,6 +72,36 @@ from redrsi_serve.runtime.hardware import (
 )
 from redrsi_serve.source_control import clone_independent
 from redrsi_serve.workload_observation import observe_sglang_workers
+
+
+def cuda_extension_build_plan(accelerator_profile: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Derive how a native CUDA extension source is compiled for this accelerator.
+
+    The old logic keyed off `vendor in ("nvidia", "rocm")`, which made PPU
+    (`vendor=ppu`, but `native_ext_backend=nvcc_cuda`) fall into the `.cpp`
+    branch and skip `--use_fast_math`. PPU exposes CUDA-compat PyTorch and
+    compiles `.cu`/fast-math through the nvcc-compatible toolchain just like
+    NVIDIA (see skills/ppu-810e/SKILL.md). Key off `native_ext_backend` instead
+    so every CUDA-toolchain vendor is treated consistently, with a vendor-based
+    fallback for older profiles that lack the field.
+    """
+    profile = accelerator_profile or {}
+    backend = str(profile.get("native_ext_backend") or "").strip().lower()
+    vendor = str(profile.get("vendor") or "").strip().lower()
+    if not backend:
+        # Backward compatibility with profiles predating native_ext_backend.
+        backend = "nvcc_cuda" if vendor in ("nvidia", "rocm") else "cpp_ascend"
+    nvcc_like = backend in ("nvcc_cuda", "nvcc", "cuda")
+    hip_like = backend in ("hip_rocm", "hip")
+    return {
+        # nvcc/hip toolchains compile CUDA/HIP sources as .cu; C++/Ascend use .cpp.
+        "cuda_suffix": ".cu" if (nvcc_like or hip_like) else ".cpp",
+        # --use_fast_math is an nvcc flag; HIP and plain C++ do not take it.
+        "use_fast_math": nvcc_like,
+        # TORCH_CUDA_ARCH_LIST is only useful when the profile measured a real
+        # CUDA arch (NVIDIA). PPU's CUDA-compat layer does not expose one.
+        "set_cuda_arch": nvcc_like and bool(str(profile.get("torch_cuda_arch") or "").strip()),
+    }
 
 
 class EngineWorkspaceMixin:
@@ -354,14 +385,28 @@ class EngineWorkspaceMixin:
                     ("enable_metrics", True),
                 ]
             else:
-                min_tp = self.gpu_count
+                vendor_name = str(self.accelerator_profile.get("vendor") or "")
+                init_tp = self.gpu_count
+                init_dp = 1
+                if vendor_name == "kunlun" and not self.decode_host and weight_gb > 0:
+                    valid_kl_tps = [
+                        tp for tp in sorted({1, 2, 4, 8, self.gpu_count})
+                        if tp <= self.gpu_count and self.gpu_count % tp == 0 and (not heads or heads % tp == 0)
+                    ]
+                    fit_kl_tps = [tp for tp in valid_kl_tps if weight_gb <= tp * vram_gb * 0.62]
+                    if fit_kl_tps:
+                        init_tp = fit_kl_tps[0]
+                        init_dp = max(1, self.gpu_count // init_tp)
+                min_tp = init_tp
                 init_chunk = 32768 if vram_gb >= 200.0 else (16384 if vram_gb >= 120.0 else 8192)
-                compact_bs = [b for b in (1, 2, 4, 8, 16, 32, 64) if b <= max(64, self.speed_concurrency)]
+                bs_ladder = (1, 4, 8, 16, 32, 64) if vendor_name == "kunlun" else (1, 2, 4, 8, 16, 32, 64)
+                compact_bs = [b for b in bs_ladder if b <= max(64, self.speed_concurrency)]
+                mem_frac = 0.82 if vendor_name == "kunlun" else 0.85
                 candidates = [
                     ("model_path", str(self.model_path)),
                     ("trust_remote_code", True),
-                    ("tp_size", self.gpu_count),
-                    ("mem_fraction_static", 0.85),
+                    ("tp_size", init_tp),
+                    ("mem_fraction_static", mem_frac),
                     ("weight_loader_prefetch_checkpoints", True),
                     ("cuda_graph_backend_prefill", "disabled"),
                     ("chunked_prefill_size", init_chunk),
@@ -371,13 +416,24 @@ class EngineWorkspaceMixin:
                     ("cuda_graph_bs", compact_bs),
                     ("enable_metrics", True),
                 ]
+                if init_dp > 1:
+                    candidates.append(("dp_size", init_dp))
             if is_multimodal and self.decode_host:
                 candidates.append(("language_only", True))
+            if self.accelerator_profile.get("vendor") == "kunlun":
+                candidates.append(("attention_backend", "kunlun"))
+                if not self.minimal_baseline:
+                    candidates.append(("num_continuous_decode_steps", 8))
+            if self.accelerator_profile.get("vendor") in ("kunlun", "ppu"):
+                candidates.append(("sampling_backend", "pytorch"))
+                candidates.append(("disable_overlap_schedule", True))
+                candidates.append(("disable_prefill_cuda_graph", True))
             if has_linear_attn and not self.minimal_baseline:
-                candidates.extend([
-                    ("mamba_ssm_dtype", "bfloat16"),
-                    ("mamba_radix_cache_strategy", "extra_buffer"),
-                ])
+                candidates.append(("mamba_ssm_dtype", "bfloat16"))
+                if self.accelerator_profile.get("vendor") == "kunlun" and dict(candidates).get("dp_size", 1) > 1:
+                    candidates.append(("disable_radix_cache", True))
+                else:
+                    candidates.append(("mamba_radix_cache_strategy", "extra_buffer"))
             if "engram" in (json.dumps(m_cfg).lower() if m_cfg else ""):
                 candidates.append(("engram_config", '{"cpu_offload":true,"dp_shared_memory":false,"embedding_across_dp":false}'))
             moe_inter = int(t_cfg.get("moe_intermediate_size") or m_cfg.get("moe_intermediate_size") or 0)
@@ -408,7 +464,7 @@ class EngineWorkspaceMixin:
         pkg_dir = pathlib.Path(__file__).resolve().parents[1]
         shutil.copy2(pkg_dir / "operator_probe.py", self.hook_dir / "orsi_operator_probe.py")
         shim_source = (
-            "import os, sys\n"
+            "import importlib.util, os, sys\n"
             "_hd = os.path.dirname(os.path.abspath(__file__))\n"
             "if _hd not in sys.path:\n"
             "    sys.path.insert(0, _hd)\n"
@@ -417,6 +473,20 @@ class EngineWorkspaceMixin:
             "    install_sglang_hot_hook()\n"
             "except Exception:\n"
             "    pass\n"
+            "# Chain-load any downstream OOT platform sitecustomize.py (e.g., sglang-kunlun)\n"
+            "for _p in list(sys.path):\n"
+            "    if not _p or os.path.abspath(_p) == _hd:\n"
+            "        continue\n"
+            "    _cand = os.path.join(_p, 'sitecustomize.py')\n"
+            "    if os.path.isfile(_cand):\n"
+            "        try:\n"
+            "            _sp = importlib.util.spec_from_file_location('_orsi_chained_sitecustomize', _cand)\n"
+            "            if _sp and _sp.loader:\n"
+            "                _mod = importlib.util.module_from_spec(_sp)\n"
+            "                _sp.loader.exec_module(_mod)\n"
+            "        except Exception:\n"
+            "            pass\n"
+            "        break\n"
         )
         if self.engine_kind == "vllm":
             shutil.copy2(pkg_dir / "sglang_hot_hook.py", self.hook_dir / "sglang_hot_hook.py")
@@ -442,7 +512,7 @@ class EngineWorkspaceMixin:
         probe = (
             "import importlib.util, json, pathlib\n"
             "out = {}\n"
-            "for pkg in ('sglang', 'vllm', 'vllm_ascend'):\n"
+            "for pkg in ('sglang', 'sglang_kunlun', 'vllm', 'vllm_ascend', 'vllm_kunlun'):\n"
             "    try:\n"
             "        sp = importlib.util.find_spec(pkg)\n"
             "        if sp and sp.origin:\n"
@@ -513,6 +583,20 @@ class EngineWorkspaceMixin:
                 subprocess.run(["git", "add", "--", *sr_patch["patched_files"]], cwd=self.engine_dir, check=True, capture_output=True)
                 subprocess.run(
                     ["git", "commit", "-m", "openrsi: enable native SGLang ReqToTokenPool in-place hot scaling"],
+                    cwd=self.engine_dir,
+                    check=False,
+                    capture_output=True,
+                )
+        if not self.minimal_baseline and not getattr(self, "disable_hot_runtime", False):
+            base_opt = apply_base_engine_optimizations(
+                self.engine_dir,
+                engine_kind=self.engine_kind,
+                vendor=str(self.accelerator_profile.get("vendor") or "auto"),
+            )
+            if base_opt.get("patched_files") and (self.engine_dir / ".git").exists():
+                subprocess.run(["git", "add", "--", *base_opt["patched_files"]], cwd=self.engine_dir, check=True, capture_output=True)
+                subprocess.run(
+                    ["git", "commit", "-m", "openrsi: apply verified lossless base-engine optimizations"],
                     cwd=self.engine_dir,
                     check=False,
                     capture_output=True,
@@ -682,6 +766,20 @@ class EngineWorkspaceMixin:
                     check=False,
                     capture_output=True,
                 )
+        if not self.minimal_baseline and not getattr(self, "disable_hot_runtime", False):
+            base_opt = apply_base_engine_optimizations(
+                self.engine_dir,
+                engine_kind=self.engine_kind,
+                vendor=str(self.accelerator_profile.get("vendor") or "auto"),
+            )
+            if base_opt.get("patched_files") and (self.engine_dir / ".git").exists():
+                subprocess.run(["git", "add", "--", *base_opt["patched_files"]], cwd=self.engine_dir, check=True, capture_output=True)
+                subprocess.run(
+                    ["git", "commit", "-m", "openrsi: apply verified lossless base-engine optimizations"],
+                    cwd=self.engine_dir,
+                    check=False,
+                    capture_output=True,
+                )
         self._install_hot_hook_shim()
         if self.decode_host or self.peer_hosts:
             self._prepare_peer_nodes_workspace()
@@ -780,11 +878,10 @@ class EngineWorkspaceMixin:
         ext_dir = self.csrc_build_dir / f"build_{ext.ext_name}"
         ext_dir.mkdir(parents=True, exist_ok=True)
 
-        vendor = str(self.accelerator_profile.get("vendor") or "nvidia")
+        plan = cuda_extension_build_plan(self.accelerator_profile)
         sources: List[str] = []
         if (ext.cuda_source or "").strip():
-            suffix = ".cu" if vendor in ("nvidia", "rocm") else ".cpp"
-            src_p = ext_dir / f"{ext.ext_name}_kernel{suffix}"
+            src_p = ext_dir / f"{ext.ext_name}_kernel{plan['cuda_suffix']}"
             src_p.write_text(ext.cuda_source, encoding="utf-8")
             sources.append(str(src_p))
         if (ext.cpp_source or "").strip():
@@ -792,7 +889,7 @@ class EngineWorkspaceMixin:
             cpp_p.write_text(ext.cpp_source, encoding="utf-8")
             sources.append(str(cpp_p))
 
-        cflags = ["-O3"] + (["--use_fast_math"] if vendor == "nvidia" else []) + [str(f) for f in (ext.extra_cuda_cflags or [])]
+        cflags = ["-O3"] + (["--use_fast_math"] if plan["use_fast_math"] else []) + [str(f) for f in (ext.extra_cuda_cflags or [])]
         compile_script = (
             "import torch.utils.cpp_extension as ce\n"
             f"ce.load(name={ext.ext_name!r}, sources={sources!r}, "
@@ -805,7 +902,7 @@ class EngineWorkspaceMixin:
         env.pop('OPEN_RSI_V12_CMD_DIR',None)
         env['OPEN_RSI_V12_HOT_HOOK']='0'
         detected_cuda_arch = str(self.accelerator_profile.get("torch_cuda_arch") or "").strip()
-        if vendor == "nvidia" and detected_cuda_arch:
+        if plan["set_cuda_arch"] and detected_cuda_arch:
             env.setdefault("TORCH_CUDA_ARCH_LIST", detected_cuda_arch)
         env.setdefault("MAX_JOBS", "8")
 

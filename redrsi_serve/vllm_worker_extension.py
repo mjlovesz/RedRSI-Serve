@@ -361,6 +361,26 @@ def _freeze_ir_counters():
                 impl.impl_fn = impl.impl_fn.__wrapped__
 
 
+def _load_hot_hook_module():
+    """Return a single canonical `sglang_hot_hook` module object across package/bare import paths."""
+    mod = sys.modules.get("redrsi_serve.sglang_hot_hook") or sys.modules.get("sglang_hot_hook")
+    if mod is None:
+        try:
+            mod = importlib.import_module("redrsi_serve.sglang_hot_hook")
+        except ImportError:
+            mod = importlib.import_module("sglang_hot_hook")
+    sys.modules.setdefault("redrsi_serve.sglang_hot_hook", mod)
+    sys.modules.setdefault("sglang_hot_hook", mod)
+    return mod
+
+
+_hook = _load_hot_hook_module()
+_ColdImportRequiredError = _hook._ColdImportRequiredError
+_CALL_COUNTS = _hook._CALL_COUNTS
+_EAGER_CALL_COUNTS = _hook._EAGER_CALL_COUNTS
+
+
+
 class RSIWorkerExtension:
     def _vllm_uses_captured_graphs(self) -> bool:
         if bool(getattr(getattr(self, "model_config", None), "enforce_eager", False)):
@@ -463,6 +483,12 @@ class RSIWorkerExtension:
 
     def _hot_code_vllm(self, command: Dict[str, Any]) -> Dict[str, Any]:
         global _VLLM_ACTIVE_RESTORERS, _VLLM_GRAPH_RECAPTURED_DIRTY
+        _hh = _load_hot_hook_module()
+        _CALL_COUNTS = _hh._CALL_COUNTS
+        _ColdImportRequiredError = _hh._ColdImportRequiredError
+        _EAGER_CALL_COUNTS = _hh._EAGER_CALL_COUNTS
+        _changed_module_code = _hh._changed_module_code
+        _wrap_callable_with_counter = _hh._wrap_callable_with_counter
 
         t0 = time.monotonic()
         restorers: List[Callable[[], None]] = []
@@ -535,7 +561,7 @@ class RSIWorkerExtension:
                 exec_ns = dict(mod.__dict__)
                 original_source = m_entry.get("original_source")
                 code_obj = (
-                    _hook._changed_module_code(original_source, new_source, file_path)
+                    _changed_module_code(original_source, new_source, file_path)
                     if original_source is not None
                     else compile(new_source, file_path, "exec")
                 )
@@ -564,7 +590,7 @@ class RSIWorkerExtension:
                                 continue
                             _bind_live_class(attr_v, new_val, old_val)
                             sym_tag = f"{mod_name.rsplit('.', 1)[-1]}:{name}.{attr_k}"
-                            wrapped_attr = _hook._wrap_callable_with_counter(attr_v, sym_tag)
+                            wrapped_attr = _wrap_callable_with_counter(attr_v, sym_tag)
                             try:
                                 setattr(old_val, attr_k, wrapped_attr)
                             except (AttributeError, TypeError):
@@ -594,7 +620,7 @@ class RSIWorkerExtension:
                         continue
 
                     sym_tag = f"{mod_name.rsplit('.', 1)[-1]}:{name}"
-                    bound_val = _hook._wrap_callable_with_counter(new_val, sym_tag)
+                    bound_val = _wrap_callable_with_counter(new_val, sym_tag)
                     mod.__dict__[name] = bound_val
                     rebound_symbols.append(sym_tag)
 
@@ -732,8 +758,9 @@ class RSIWorkerExtension:
 
     def _revert_vllm(self) -> Dict[str, Any]:
         global _VLLM_ACTIVE_RESTORERS, _VLLM_GRAPH_RECAPTURED_DIRTY
-        _CALL_COUNTS.clear()
-        _EAGER_CALL_COUNTS.clear()
+        _hh = _load_hot_hook_module()
+        _hh._CALL_COUNTS.clear()
+        _hh._EAGER_CALL_COUNTS.clear()
         errs: List[str] = []
         for fn in reversed(_VLLM_ACTIVE_RESTORERS):
             try:
@@ -774,15 +801,19 @@ class RSIWorkerExtension:
         if action == "revert":
             return self._revert_vllm()
         if action == "reset_stats":
-            for k in list(_EAGER_CALL_COUNTS.keys()):
-                _EAGER_CALL_COUNTS[k] = 0
+            _hh = _load_hot_hook_module()
+            for k in list(_hh._EAGER_CALL_COUNTS.keys()):
+                _hh._EAGER_CALL_COUNTS[k] = 0
             return {"ok": True}
         if action == "freeze_stats":
             _freeze_cached_methods(getattr(self, "model_runner", None))
             _freeze_ir_counters()
-            _hook._disable_call_counters()
-            return {"ok": True, "call_counts": dict(_CALL_COUNTS), "eager_call_counts": dict(_EAGER_CALL_COUNTS)}
+            _hh = _load_hot_hook_module()
+            _hh._disable_call_counters()
+            return {"ok": True, "call_counts": dict(_hh._CALL_COUNTS), "eager_call_counts": dict(_hh._EAGER_CALL_COUNTS)}
         if action == "get_stats":
+            _hh = _load_hot_hook_module()
+            _CALL_COUNTS, _EAGER_CALL_COUNTS = _hh._CALL_COUNTS, _hh._EAGER_CALL_COUNTS
             mem_gb = 0.0
             torch = sys.modules.get("torch")
             try:

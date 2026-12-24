@@ -304,6 +304,10 @@ def run_operator_probe(spec: Dict[str, Any], device: Any, artifact_dir: object) 
     from torch.utils._pytree import tree_flatten, tree_map
 
     device = torch.device(device)
+    # PPU-ZW810E is exposed through a CUDA-compatible torch.cuda fork, so it
+    # arrives here as device.type == "cuda" and uses torch.cuda.CUDAGraph.  Do NOT
+    # add "xpu" here: on PPU nodes torch.xpu exists but has zero devices, so an
+    # xpu probe would be invalid (see skills/ppu-810e/SKILL.md).
     if device.type not in ("cuda", "npu"):
         raise ValueError("Operator probes require a real graph-capable accelerator")
     backend = getattr(torch, device.type)

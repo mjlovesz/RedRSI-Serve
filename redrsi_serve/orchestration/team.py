@@ -166,11 +166,17 @@ def build_system_prompt_for_role(
         )
 
     if allow_cuda_ext:
-        ext_desc = (
-            f"CUDA C++ (`.cu`, target `{arch}`)"
-            if vendor == "nvidia"
-            else ("HIP C++ (`.cu`)" if vendor == "rocm" else "C++ / PyBind11 (`cpp_source` / Ascend NPU)")
-        )
+        _ext_backend = str(accel_profile.get("native_ext_backend") or "").strip().lower()
+        if not _ext_backend:
+            _ext_backend = "nvcc_cuda" if vendor in ("nvidia", "rocm") else "cpp_ascend"
+        if _ext_backend in ("nvcc_cuda", "nvcc", "cuda"):
+            # PPU (vendor=ppu) also reports nvcc_cuda via its CUDA-compat
+            # toolchain; it compiles .cu with --use_fast_math just like NVIDIA.
+            ext_desc = f"CUDA C++ (`.cu`, target `{arch}`, `--use_fast_math`)"
+        elif _ext_backend in ("hip_rocm", "hip"):
+            ext_desc = "HIP C++ (`.cu`)"
+        else:
+            ext_desc = "C++ / PyBind11 (`cpp_source` / Ascend NPU)"
         rules.append(
             f"4. OPTIONAL CPU-PRECOMPILED NATIVE EXTENSION (`cuda_extension`):\n"
             f"   - When precompiled C++/CUDA ops dominate `hotspots` or Python/Triton cannot express a fusion cleanly, provide `\"cuda_extension\": {{\"ext_name\": \"orsi_custom_op\", \"cuda_source\": \"...\", \"cpp_source\": \"...\"}}` "

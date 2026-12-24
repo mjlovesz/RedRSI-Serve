@@ -5,10 +5,37 @@ import types
 import unittest
 from unittest.mock import Mock, patch
 
-from redrsi_serve.bootstrap import initialize_with_recovery
+from redrsi_serve.bootstrap import (
+    BOOT_LOAD_CRITICAL_KEYS,
+    _reset_overrides_preserving_load_critical,
+    initialize_with_recovery,
+)
 
 
 class BootstrapResumeTests(unittest.TestCase):
+    def test_safe_boot_reset_preserves_model_load_critical_overrides(self):
+        """Safe-boot ladder must strip performance knobs but keep quantization etc.
+
+        Regression: clearing all overrides made SGLang auto-select compressed-tensors
+        for an int-quantized checkpoint -> PPU sgl_kernel int8_scaled_mm crash.
+        """
+        engine = types.SimpleNamespace(initial_launch_overrides={
+            "quantization": "w8a8_int8",
+            "moe_runner_backend": "deep_gemm",
+            "served_model_name": "DeepSeek-V4.1",
+            "mem_fraction_static": 0.85,
+            "max_running_requests": 256,
+            "cuda_graph_max_bs_decode": 80,
+            "chunked_prefill_size": 8192,
+        })
+        _reset_overrides_preserving_load_critical(engine)
+        self.assertEqual(engine.initial_launch_overrides["quantization"], "w8a8_int8")
+        self.assertEqual(engine.initial_launch_overrides["moe_runner_backend"], "deep_gemm")
+        self.assertEqual(engine.initial_launch_overrides["served_model_name"], "DeepSeek-V4.1")
+        for perf_key in ("mem_fraction_static", "max_running_requests", "cuda_graph_max_bs_decode", "chunked_prefill_size"):
+            self.assertNotIn(perf_key, engine.initial_launch_overrides)
+        self.assertIn("quantization", BOOT_LOAD_CRITICAL_KEYS)
+
     def test_matched_evidence_continues_investigation_without_repeating_failed_start(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=pathlib.Path(tmp);prior=root/'old/bootstrap/00';prior.mkdir(parents=True)

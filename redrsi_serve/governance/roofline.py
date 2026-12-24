@@ -33,6 +33,15 @@ HARDWARE_SPECS: Dict[str, Dict[str, float]] = {
     # AMD Instinct ROCm
     "MI325X": {"bf16_tflops": 1307.0, "hbm_gb_s": 6000.0, "interconnect_gb_s": 896.0},
     "MI300X": {"bf16_tflops": 1307.0, "hbm_gb_s": 5300.0, "interconnect_gb_s": 896.0},
+    # Alibaba Pingtouge Zhenwu PPU (PPU-ZW810E), 96 GiB HBM/card.  Figures are
+    # conservative placeholders so the SOL model has a sane floor on this backend;
+    # override with the measured `probed_hw` argument once on-device profiling is
+    # available (see skills/ppu-810e/SKILL.md).  Name substring is matched below.
+    "PPU-ZW810E": {"bf16_tflops": 400.0, "hbm_gb_s": 3200.0, "interconnect_gb_s": 800.0},
+    "ZW810E": {"bf16_tflops": 400.0, "hbm_gb_s": 3200.0, "interconnect_gb_s": 800.0},
+    # Baidu Kunlunxin XPU (`P800` / `P800 OAM`), 96 GiB HBM/card.
+    "KUNLUNXIN P800": {"bf16_tflops": 395.0, "hbm_gb_s": 3600.0, "interconnect_gb_s": 768.0},
+    "P800": {"bf16_tflops": 395.0, "hbm_gb_s": 3600.0, "interconnect_gb_s": 768.0},
 }
 
 

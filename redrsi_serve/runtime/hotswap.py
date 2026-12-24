@@ -572,13 +572,16 @@ class EngineHotSwapMixin:
                     with contextlib.suppress(Exception):
                         self._send_hook_cmd({"action": "reset_stats"}, timeout=8.0)
 
-            # Step 4A: Short diagnostic workload (different from the full benchmark).
+            # Step 4A: Short diagnostic workload (different from the full benchmark; non-ranking error-rate check).
+            # Detach Python call-counter wrappers immediately AFTER FastProbe so functions triggered only by
+            # FastProbe's batch/concurrency shape are recorded before Gate 4B dead-branch inspection, while
+            # performance-gated runs (Gate 4C Matched-Wave and Step 5 Full Benchmark) incur zero counter overhead.
+            self._eval_phase("fast_probe")
+            probe_res = self._run_probe_once()
             if self._has_hot_code_channel() and sources_map:
                 ok_stats, stats_info = self._send_hook_cmd({"action": "freeze_stats"}, timeout=8.0)
                 if not ok_stats:
                     raise RuntimeError(f"Cannot detach diagnostic counters before measurement: {stats_info}")
-            self._eval_phase("fast_probe")
-            probe_res = self._run_probe_once()
 
             def _gather_eval_telemetry(full_res: Optional[Dict[str, float]] = None) -> Dict[str, Any]:
                 call_counts: Dict[str, int] = {}
