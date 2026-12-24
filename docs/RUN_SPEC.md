@@ -1,5 +1,7 @@
 # RedRSI fixed-concurrency runs · RunSpec 1.3
 
+Agent-facing procedure and confirmation gate: [`skills/redrsi-run-spec/SKILL.md`](../skills/redrsi-run-spec/SKILL.md). This file is the field/schema reference; it is not an instruction prompt.
+
 A run optimizes one fixed closed-loop client concurrency C. The outer workflow derives C
 for this campaign from the capacity estimate and existing external measurements, freezes
 it in the RunSpec, validates the selected revision at the specified rate Q with its own
@@ -62,3 +64,26 @@ configuration belong to the outer workflow.
 python3 -m unittest discover -s checks
 python3 -m unittest discover -s tests
 ```
+
+## Outer capacity evidence
+
+`redrsi_serve.outer_capacity` implements the red-teng outer controller's pure
+checks. It does not change the inner RunSpec or board: it accepts an
+already-measured open-arrival window summary and validates it against a
+`CapacityPlan` and the same watermark.
+
+- `validate_capacity_plan(plan)` checks the required search/stage thresholds.
+- `evaluate_capacity_window(window, plan=..., watermark=...)` returns
+  PASS, FAIL or INVALID for one final window.
+- `confirm_capacity_point(windows, ...)` requires independent windows and
+  returns the lower completed QPS.
+- `next_capacity_probe(plan, observations)` returns the next Q or a terminal
+  search state.
+- `build_capacity_report(plan, confirmed=..., failed_qps=..., holdout=...)`
+  keeps planned Q, search-completed QPS and delivered QPS separate.
+
+See `examples/capacity_plan.example.json` for the plan fields. Load generation is
+outside the module; the plan and window evidence must come from the external test
+project. AIPerf is the default open-arrival tool (it is not bundled here). This repo
+does not implement C selection; C is an outer-workflow choice from an existing
+capacity report or an initial estimate.

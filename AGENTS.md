@@ -56,6 +56,8 @@ Inspect the returned JSON fields:
 
 ### Step 2A — Track A: Run Live Autonomous RSI Optimization
 
+> **RunSpec 1.3 campaigns first:** follow [`skills/redrsi-run-spec/SKILL.md`](skills/redrsi-run-spec/SKILL.md) for the agent-facing workflow: inspect the environment, derive the campaign C, show the RunSpec summary and get explicit user confirmation, then pass the frozen JSON with `--run-spec`. The flag-only command below is the legacy native path when no RunSpec is intended.
+
 Start from the unmodified minimal baseline (`--minimal-baseline`, `1.00x`) using the pod's installed engine snapshot (`--engine-src auto`, leaves global `site-packages` untouched):
 
 ```bash
