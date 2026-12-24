@@ -299,7 +299,7 @@ class CentralGPUScheduler:
                 self.board.promotion_blocked = True
                 self.board.record_drift_retest(record)
                 return
-            window_wms = [compute_watermark(w, op["effective_slo"], tier=op.get("primary_tier")) for w in windows]
+            window_wms = [compute_watermark(w, op["effective_slo"]) for w in windows]
             record["window_viols"] = [wm.get("viol") for wm in window_wms]
             from redrsi_serve.run_spec import combine_repeat_measurements
             median_window = combine_repeat_measurements(windows)
@@ -309,9 +309,9 @@ class CentralGPUScheduler:
                 drift_pct = round((float(median_drain) - float(champion_drain)) / float(champion_drain) * 100.0, 4)
             record["median_drain_ms"] = median_drain
             record["drift_pct"] = drift_pct
-            wm_med = compute_watermark(median_window, op.get("effective_slo") or {}, tier=op.get("primary_tier"))
+            wm_med = compute_watermark(median_window, op.get("effective_slo") or {})
             record["viol"] = wm_med.get("viol")
-            threshold = float(op.get("drift_threshold") or 3.0)
+            threshold = float(op.get("drift_threshold", 3.0))
             failed_window_idx = [i for i, wm in enumerate(window_wms) if not wm.get("feasible")]
             hard_fail = (not bool(wm_med.get("feasible"))) or bool(failed_window_idx)
             if (drift_pct is not None and abs(drift_pct) > threshold) or hard_fail:
@@ -324,13 +324,15 @@ class CentralGPUScheduler:
                 self.board.record_drift_retest(record)
                 return
             # No drift: atomically refresh champion snapshot with the median of the three windows.
-            # This is calibration, not an ADOPT: watermark_mode/tier_bests/commit are unchanged.
+            # This is calibration, not an ADOPT: the champion commit is unchanged.
             from redrsi_serve.run_spec import refresh_champion_from_retest
+            op = dict(op)  # Publish the new snapshot under the Board lock.
             refresh_champion_from_retest(op, median_window)
             op["last_drift_retest_ts"] = record["ts"]
             op["champion_watermark_after_retest"] = snapshot_from_measurement(median_window)
             record.update(verdict="calibrated", reason="median of three full windows refreshed champion metrics")
             self.board.set_operating_point(op)
+            self.engine.operating_point = self.board.operating_point
             self.board.reset_drift_backstop_counter()
             self.board.record_drift_retest(record)
 
@@ -894,9 +896,8 @@ class CentralGPUScheduler:
                             f"{rec.after_tok_s} tok/s ({rec.speedup_pct:+.2f}%) | scope={rec.target_scope}",
                             flush=True,
                         )
-                    elif rec.decision == "TIER_BEST":
-                        print(f"[RedRSI-Serve] [Trial #{rec.seq_id} TIER_BEST] "
-                              f"{tel['confirmed_tiers']} saved at {tel['tier_ref']}", flush=True)
+                    elif rec.decision == "RESERVE":
+                        print(f"[RedRSI-Serve] [Trial #{rec.seq_id} RESERVE] {rec.reject_reason[:160]}", flush=True)
                     elif rec.status in ("INVALID", "ISOLATE"):
                         print(f"[RedRSI-Serve] [Trial #{rec.seq_id} {rec.status}] {rec.reject_reason[:160]}", flush=True)
                     else:
@@ -907,7 +908,7 @@ class CentralGPUScheduler:
                             flush=True,
                         )
                     if (self.evolver is not None and rec.status not in ("INVALID", "ISOLATE")
-                            and rec.decision != "TIER_BEST"):
+                            and rec.decision != "RESERVE"):
                         try:
                             self.evolver.record_attempt_outcome(
                                 agent_id=req.agent_id,

@@ -1,11 +1,11 @@
 """Frozen run contracts, derived operating points and absolute watermark gating.
 
-This module is the single home for the 红藤 3.0 (v1.1) control-plane objects:
+This module is the single home for the 红藤 3.0 (v1.3) control-plane objects:
 
 * ``RunSpec``      - frozen policy (SLO, workload, gates, budget); never edited by agents.
 * ``OperatingPoint`` - baseline-derived numbers + resolved gates + champion snapshot.
 * ``TrialRecord``  - one measurement, including streaming latency and validity status.
-* ``StageReport``  - stage-exit verdict and next-stage RunSpec material.
+* ``StageReport``  - facts for one closed-loop stage, without an external verdict.
 
 Only pure functions live here so the gate can be unit-tested without a GPU or a live engine.
 The objects are persisted as plain JSON dicts on ``SharedOptimizationBoard``.
@@ -23,8 +23,7 @@ import statistics
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
-SPEC_VERSION = "1.1"
-OBJECTIVES = ("capacity", "goodput")
+SPEC_VERSION = "1.3"
 
 # The working-point parameters that may not be moved inside a closed-loop stage.
 DEFAULT_FROZEN_LAUNCH_KEYS: Tuple[str, ...] = (
@@ -45,7 +44,6 @@ DEFAULT_GATES: Dict[str, Any] = {
     "drift_floor_pct": 3.0,
     "track_regression_cap_pct": 25.0,
     "drift_backstop_trials": 100,
-    "watermark_mode": "auto",
 }
 
 DEFAULT_BUDGET: Dict[str, Any] = {
@@ -102,39 +100,19 @@ def validate_run_spec(spec: Any) -> Dict[str, Any]:
     if not isinstance(spec, dict):
         raise RunSpecError("RunSpec must be a JSON object")
     version = str(spec.get("spec_version") or "")
-    if version not in ("1.0", "1.1"):
-        raise RunSpecError(f"spec_version must be '1.1' (got {spec.get('spec_version')!r})")
-
-    objective = str(spec.get("objective") or "capacity").lower()
-    if objective not in OBJECTIVES:
-        raise RunSpecError(f"objective must be one of {OBJECTIVES}, got {objective!r}")
+    if version != SPEC_VERSION:
+        raise RunSpecError(f"spec_version must be '{SPEC_VERSION}' (got {spec.get('spec_version')!r})")
 
     slo = spec.get("slo")
     if not isinstance(slo, dict):
         raise RunSpecError("slo must be an object")
-    if objective == "capacity":
-        _num(slo.get("p50_ttft_ms"), "slo.p50_ttft_ms", minimum=0.0, allow_zero=False)
-        _num(slo.get("avg_tpot_ms"), "slo.avg_tpot_ms", minimum=0.0, allow_zero=False)
-        if "qps_per_card_min" in slo:
-            _num(slo.get("qps_per_card_min"), "slo.qps_per_card_min", minimum=0.0)
-        uplift = slo.get("watermark_uplift_pct", 0)
-        _num(uplift, "slo.watermark_uplift_pct", minimum=0.0)
-        if "tiers_pct" in slo:
-            raise RunSpecError("slo.tiers_pct is a goodput contract and cannot be combined with the capacity contract")
-    else:
-        _num(slo.get("p95_ttft_ms"), "slo.p95_ttft_ms", minimum=0.0, allow_zero=False)
-        _num(slo.get("p95_tpot_ms"), "slo.p95_tpot_ms", minimum=0.0, allow_zero=False)
-        tiers = slo.get("tiers_pct")
-        if not isinstance(tiers, dict) or not tiers:
-            raise RunSpecError("goodput contracts require non-empty slo.tiers_pct")
-        for name, pct in tiers.items():
-            _num(pct, f"slo.tiers_pct.{name}", minimum=0.0)
-        primary = slo.get("primary_tier")
-        if primary not in tiers:
-            raise RunSpecError("slo.primary_tier must name one of slo.tiers_pct")
-        uplift = slo.get("watermark_uplift_pct", 0)
-        if _is_number(uplift) and float(uplift) != 0.0:
-            raise RunSpecError("goodput contracts use slo.tiers_pct; watermark_uplift_pct cannot be stacked")
+    limits = slo.get("watermark")
+    if not isinstance(limits, dict):
+        raise RunSpecError("slo.watermark must be an object")
+    for key in ("p50_ttft_ms", "avg_tpot_ms"):
+        _num(limits.get(key), f"watermark.{key}", minimum=0.0, allow_zero=False)
+    if "qps_per_card_min" in slo:
+        _num(slo.get("qps_per_card_min"), "slo.qps_per_card_min", minimum=0.0)
 
     workload = spec.get("workload")
     if workload is not None:
@@ -147,24 +125,14 @@ def validate_run_spec(spec: Any) -> Dict[str, Any]:
             raise RunSpecError("workload.ignore_eos must be boolean")
 
     operating_point = spec.get("operating_point")
-    if operating_point is not None:
-        if not isinstance(operating_point, dict):
-            raise RunSpecError("operating_point must be an object")
-        if "client_concurrency" in operating_point:
-            _int(operating_point["client_concurrency"], "operating_point.client_concurrency", minimum=1)
-        if "admission_per_replica" in operating_point:
-            _int(operating_point["admission_per_replica"], "operating_point.admission_per_replica", minimum=1)
-        if "requests" in operating_point:
-            _int(operating_point["requests"], "operating_point.requests", minimum=1)
-        if "expected_serving_width" in operating_point:
-            _int(operating_point["expected_serving_width"], "operating_point.expected_serving_width", minimum=1)
-        if "requests" in operating_point and "client_concurrency" in operating_point:
-            expected = 5 * int(operating_point["client_concurrency"])
-            if int(operating_point["requests"]) != expected:
-                raise RunSpecError(
-                    "operating_point.requests must equal 5 x client_concurrency "
-                    f"({expected}), got {operating_point['requests']}"
-                )
+    if not isinstance(operating_point, dict) or "client_concurrency" not in operating_point:
+        raise RunSpecError("a fixed operating_point.client_concurrency is required")
+    client = _int(operating_point["client_concurrency"], "operating_point.client_concurrency", minimum=1)
+    for key in ("admission_per_replica", "expected_serving_width"):
+        if key in operating_point:
+            _int(operating_point[key], f"operating_point.{key}", minimum=1)
+    if "requests" in operating_point:
+        _int(operating_point["requests"], "operating_point.requests", minimum=1)
 
     gates = spec.get("gates")
     if gates is not None:
@@ -177,9 +145,6 @@ def validate_run_spec(spec: Any) -> Dict[str, Any]:
                 _num(gates[k], f"gates.{k}", minimum=0.0)
         if "drift_backstop_trials" in gates:
             _int(gates["drift_backstop_trials"], "gates.drift_backstop_trials", minimum=1)
-        mode = str(gates.get("watermark_mode") or "auto")
-        if mode not in ("auto", "track", "enforce"):
-            raise RunSpecError("gates.watermark_mode must be auto, track or enforce")
 
     budget = spec.get("budget")
     if budget is not None:
@@ -191,30 +156,6 @@ def validate_run_spec(spec: Any) -> Dict[str, Any]:
             _int(budget["max_no_adopt"], "budget.max_no_adopt", minimum=0)
         if "max_invalid_retries" in budget:
             _int(budget["max_invalid_retries"], "budget.max_invalid_retries", minimum=0)
-
-    open_loop = spec.get("open_loop")
-    if open_loop is not None:
-        if not isinstance(open_loop, dict):
-            raise RunSpecError("open_loop must be an object")
-        required = open_loop.get("required_for_delivery", True)
-        if not isinstance(required, bool):
-            raise RunSpecError("open_loop.required_for_delivery must be boolean")
-        if required and not {"initial_qps", "sample_counts"} <= open_loop.keys():
-            raise RunSpecError("required open_loop needs initial_qps and sample_counts")
-        if "initial_qps" in open_loop:
-            _num(open_loop["initial_qps"], "open_loop.initial_qps", minimum=0.0, allow_zero=False)
-        if "sample_counts" in open_loop:
-            counts = open_loop["sample_counts"]
-            if not isinstance(counts, list) or not counts:
-                raise RunSpecError("open_loop.sample_counts must be a non-empty list")
-            for i, n in enumerate(counts):
-                _int(n, f"open_loop.sample_counts[{i}]", minimum=1)
-        for k in ("admission_candidates",):
-            if k in open_loop and not isinstance(open_loop[k], list):
-                raise RunSpecError(f"open_loop.{k} must be a list")
-        for k in ("min_duration_s", "max_queue_growth_rps"):
-            if k in open_loop:
-                _num(open_loop[k], f"open_loop.{k}", minimum=0.0)
 
     return spec
 
@@ -251,43 +192,15 @@ def workload_from_spec(spec: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 def operating_point_declaration(spec: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     op = dict((spec or {}).get("operating_point") or {})
     client = op.get("client_concurrency")
-    if op.get("requests") is None and isinstance(client, int) and client > 0:
-        op["requests"] = 5 * client
+    if _is_number(client) and client > 0:
+        op.setdefault("requests", 5 * int(client))
+        op.setdefault("admission_per_replica", int(client))
     return op
 
 
 def effective_slo_from_spec(spec: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """Return the contract limits with the frozen uplift applied (§3.1 / §4.4.6)."""
-    slo = dict((spec or {}).get("slo") or {})
-    objective = str((spec or {}).get("objective") or "capacity").lower()
-    if objective == "capacity":
-        uplift = float(slo.get("watermark_uplift_pct") or 0.0)
-        factor = 1.0 + uplift / 100.0
-        return {
-            "objective": "capacity",
-            "watermark_uplift_pct": uplift,
-            "p50_ttft_ms": round(float(slo.get("p50_ttft_ms") or 0.0) * factor, 6),
-            "avg_tpot_ms": round(float(slo.get("avg_tpot_ms") or 0.0) * factor, 6),
-            "qps_per_card_min": float(slo.get("qps_per_card_min") or 0.0),
-        }
-    base_ttft = float(slo.get("p95_ttft_ms") or 0.0)
-    base_tpot = float(slo.get("p95_tpot_ms") or 0.0)
-    tiers: Dict[str, Dict[str, Any]] = {}
-    for name, pct in (slo.get("tiers_pct") or {}).items():
-        factor = 1.0 + float(pct) / 100.0
-        tiers[str(name)] = {
-            "uplift_pct": float(pct),
-            "p95_ttft_ms": round(base_ttft * factor, 6),
-            "p95_tpot_ms": round(base_tpot * factor, 6),
-        }
-    return {
-        "objective": "goodput",
-        "p95_ttft_ms": base_ttft,
-        "p95_tpot_ms": base_tpot,
-        "tiers_pct": dict(slo.get("tiers_pct") or {}),
-        "primary_tier": slo.get("primary_tier"),
-        "tiers": tiers,
-    }
+    """Preserve the v1.2 input layout for exported contracts and existing checkpoints."""
+    return copy.deepcopy((spec or {}).get("slo") or {})
 
 
 def derive_slo_targets(spec: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -300,7 +213,6 @@ def derive_slo_targets(spec: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     workload = workload_from_spec(spec)
     return {
         "spec_version": str(spec.get("spec_version") or SPEC_VERSION),
-        "objective": str(spec.get("objective") or "capacity").lower(),
         "raw_slo": copy.deepcopy(spec.get("slo") or {}),
         "effective_slo": effective_slo_from_spec(spec),
         "workload": workload,
@@ -312,45 +224,12 @@ def derive_slo_targets(spec: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def compute_tier_goodput(
-    samples: Sequence[Dict[str, Any]],
-    effective_slo: Dict[str, Any],
-    duration_s: float,
-) -> Dict[str, Any]:
-    """Per-tier goodput for the goodput objective (nearest-rank p95 is reported separately)."""
-    tiers = effective_slo.get("tiers") or {}
-    out: Dict[str, Any] = {"tier_goodput": {}, "tier_pass_count": {}, "tier_pass_rate": {}, "tier_limits": {}}
-    valid_samples = [s for s in samples if s.get("ok")]
-    total = len(samples) or 1
-    for name, tier_limits in tiers.items():
-        ttft_limit = float(tier_limits.get("p95_ttft_ms") or 0.0)
-        tpot_limit = float(tier_limits.get("p95_tpot_ms") or 0.0)
-        passed = [
-            s for s in valid_samples
-            if _is_number(s.get("ttft_ms")) and _is_number(s.get("avg_tpot_ms"))
-            and float(s["ttft_ms"]) <= ttft_limit and float(s["avg_tpot_ms"]) <= tpot_limit
-        ]
-        goodput = sum(int(s.get("tokens") or 0) for s in passed) / max(duration_s, 1e-9)
-        out["tier_goodput"][str(name)] = round(goodput, 4)
-        out["tier_pass_count"][str(name)] = len(passed)
-        out["tier_pass_rate"][str(name)] = round(len(passed) / total, 6)
-        out["tier_limits"][str(name)] = {"p95_ttft_ms": ttft_limit, "p95_tpot_ms": tpot_limit}
-    return out
-
-
-def effective_slo_limits(effective_slo: Dict[str, Any], tier: Optional[str] = None) -> Dict[str, float]:
-    """The contract metrics actually compared for one tier/objective."""
-    if str(effective_slo.get("objective") or "capacity") == "capacity":
-        return {
-            "p50_ttft_ms": float(effective_slo.get("p50_ttft_ms") or 0.0),
-            "avg_tpot_ms": float(effective_slo.get("avg_tpot_ms") or 0.0),
-        }
-    tiers = effective_slo.get("tiers") or {}
-    picked = tier or effective_slo.get("primary_tier")
-    t = tiers.get(picked) or {}
+def effective_slo_limits(effective_slo: Dict[str, Any]) -> Dict[str, float]:
+    """The window-level watermark metrics in the fixed SLO contract."""
+    watermark = effective_slo.get("watermark") or {}
     return {
-        "p95_ttft_ms": float(t.get("p95_ttft_ms") or effective_slo.get("p95_ttft_ms") or 0.0),
-        "p95_tpot_ms": float(t.get("p95_tpot_ms") or effective_slo.get("p95_tpot_ms") or 0.0),
+        "p50_ttft_ms": float(watermark.get("p50_ttft_ms") or 0.0),
+        "avg_tpot_ms": float(watermark.get("avg_tpot_ms") or 0.0),
     }
 
 
@@ -361,8 +240,6 @@ def effective_slo_limits(effective_slo: Dict[str, Any], tier: Optional[str] = No
 def compute_watermark(
     measurement: Dict[str, Any],
     effective_slo: Dict[str, Any],
-    *,
-    tier: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Compute ``viol = max(measured / effective_limit)`` over the contract metrics.
 
@@ -370,7 +247,7 @@ def compute_watermark(
     instrument failure (INVALID).  The relative tolerance ``eps`` deliberately does not enter
     this comparison: it can only trigger a re-test, never relax a hard limit.
     """
-    limits = effective_slo_limits(effective_slo, tier=tier)
+    limits = effective_slo_limits(effective_slo)
     violations: List[Dict[str, Any]] = []
     missing: List[str] = []
     viol = 0.0
@@ -402,8 +279,8 @@ def compute_watermark(
     }
 
 
-def watermark_margin_pct(measurement: Dict[str, Any], effective_slo: Dict[str, Any], *, tier: Optional[str] = None) -> Optional[float]:
-    wm = compute_watermark(measurement, effective_slo, tier=tier)
+def watermark_margin_pct(measurement: Dict[str, Any], effective_slo: Dict[str, Any]) -> Optional[float]:
+    wm = compute_watermark(measurement, effective_slo)
     return wm.get("watermark_margin_pct")
 
 
@@ -439,7 +316,7 @@ def derive_noise_gates(
     gcfg.update(gates or {})
     n = max(1, int(n_requests or 1))
     multiplier = float(gcfg.get("gain_multiplier") or 2.0)
-    drift_floor = float(gcfg.get("drift_floor_pct") or 3.0)
+    drift_floor = float(gcfg["drift_floor_pct"])
     cv_req = float(cv_req_pct) if _is_number(cv_req_pct) else 0.0
     cv_run = float(cv_run_pct) if _is_number(cv_run_pct) else 0.0
     cv_eff = cv_req / math.sqrt(float(n))
@@ -535,31 +412,30 @@ def serving_width_from_launch(
 # OperatingPoint construction and champion maintenance
 # ---------------------------------------------------------------------------
 
-def score_from_measurement(measurement: Dict[str, Any], operating_point: Dict[str, Any]) -> Optional[float]:
-    """Objective score: capacity uses per-card QPS, goodput uses the primary tier's goodput."""
-    objective = str(operating_point.get("objective") or "capacity")
-    if objective == "capacity":
-        value = measurement.get("qps_per_card")
-        if _is_number(value):
-            return float(value)
-        qps = measurement.get("qps")
-        width = operating_point.get("serving_width")
-        if _is_number(qps) and _is_number(width) and float(width) > 0:
-            return float(qps) / float(width)
+def drain_gain_ok(cand_ms: float, current_best_ms: float, gain_pct: float) -> bool:
+    """Exact native RedRSI promotion check: cand_ms <= current_best_ms / (1+g) and strictly better."""
+    return cand_ms <= current_best_ms / (1.0 + gain_pct / 100.0) and cand_ms < current_best_ms
+
+
+def drain_ms_from_measurement(measurement: Dict[str, Any]) -> Optional[float]:
+    """Native latency_ms is authoritative. Other reported durations are evidence only."""
+    ms = measurement.get("latency_ms")
+    if not _is_number(ms) or ms <= 0:
         return None
-    tier = operating_point.get("primary_tier")
-    goodput = measurement.get("tier_goodput")
-    if isinstance(goodput, dict):
-        value = goodput.get(tier)
-    else:
-        value = goodput
-    return float(value) if _is_number(value) else None
+    if "drain_ms" in measurement and (not _is_number(measurement["drain_ms"]) or measurement["drain_ms"] != ms):
+        return None
+    # The native collector rounds seconds to 3 decimals and ms to 2 decimals.
+    if "drain_sec" in measurement:
+        sec = measurement["drain_sec"]
+        if not _is_number(sec) or sec < 0 or abs(sec * 1000.0 - ms) > 0.505001:
+            return None
+    return float(ms)
 
 
 def snapshot_from_measurement(measurement: Dict[str, Any]) -> Dict[str, Any]:
     """Normalize a measurement result dict into the TrialRecord/champion metric vocabulary."""
     out = {
-        "drain_ms": measurement.get("latency_ms"),
+        "drain_ms": drain_ms_from_measurement(measurement),
         "qps": measurement.get("qps"),
         "qps_per_card": measurement.get("qps_per_card"),
         "p50_ttft_ms": measurement.get("p50_ttft_ms"),
@@ -572,28 +448,11 @@ def snapshot_from_measurement(measurement: Dict[str, Any]) -> Dict[str, Any]:
         "e2e_p95_ms": measurement.get("e2e_p95_ms"),
         "output_tok_s": measurement.get("output_tok_s"),
         "total_tok_s": measurement.get("total_tok_s"),
-        "tier_goodput": copy.deepcopy(measurement.get("tier_goodput")),
-        "tier_pass_count": copy.deepcopy(measurement.get("tier_pass_count")),
     }
     for key in ("serving_width", "requests", "error_rate", "errors", "samples_path", "n_repeats"):
         if key in measurement:
             out[key] = measurement.get(key)
     return out
-
-
-def _champion_metrics(snapshot: Dict[str, Any]) -> Dict[str, Any]:
-    """Map a champion snapshot back to the metric keys used by the watermark comparator."""
-    return {
-        "p50_ttft_ms": snapshot.get("p50_ttft_ms"),
-        "avg_tpot_ms": snapshot.get("avg_tpot_ms"),
-        "p95_ttft_ms": snapshot.get("p95_ttft_ms"),
-        "p95_tpot_ms": snapshot.get("p95_tpot_ms"),
-        "avg_itl_ms": snapshot.get("avg_itl_ms"),
-        "drain_ms": snapshot.get("drain_ms"),
-        "qps": snapshot.get("qps"),
-        "qps_per_card": snapshot.get("qps_per_card"),
-        "tier_goodput": snapshot.get("tier_goodput"),
-    }
 
 
 def build_operating_point(
@@ -603,14 +462,9 @@ def build_operating_point(
     baseline_measurement: Dict[str, Any],
     baseline_request_latencies_ms: Optional[Sequence[Any]] = None,
     baseline_run_drains_ms: Optional[Sequence[Any]] = None,
-    watermark_mode: str = "track",
-    offset: Optional[float] = None,
-    calibration_id: str = "",
-    calibration_state: str = "not_calibrated",
     entry_snapshot: Optional[Dict[str, Any]] = None,
     traffic_mode: str = "",
     input_group: str = "",
-    offered_qps: Optional[float] = None,
     schedule_id: str = "",
     champion_commit: str = "",
     input_order_digest: str = "",
@@ -623,6 +477,8 @@ def build_operating_point(
     if baseline_measurement.get("latency_ms") is None and baseline_measurement.get("baseline_ms") is not None:
         baseline_measurement["latency_ms"] = baseline_measurement.get("baseline_ms")
     snapshot = snapshot_from_measurement(baseline_measurement)
+    if snapshot["drain_ms"] is None:
+        raise RunSpecError("baseline duration is missing or inconsistent")
     snapshot["serving_width"] = int(serving_width)
     n_requests = int(declaration.get("requests") or baseline_measurement.get("requests") or 1)
     qps_min = float(effective.get("qps_per_card_min") or 0.0)
@@ -642,15 +498,10 @@ def build_operating_point(
         gates=spec.get("gates") or {},
     )
 
-    if watermark_mode == "auto":
-        watermark_mode = "track"
-    if watermark_mode not in ("track", "enforce"):
-        watermark_mode = "track"
-
-    champion_snapshot = snapshot_from_measurement(baseline_measurement)
-    champion_snapshot["serving_width"] = int(serving_width)
+    champion_snapshot = copy.deepcopy(snapshot)
+    champion_snapshot["qps"] = baseline_qps
     champion_snapshot["qps_per_card"] = baseline_qps_per_card
-    champion_wm = compute_watermark(_champion_metrics(champion_snapshot), effective)
+    champion_wm = compute_watermark(champion_snapshot, effective)
     champion_viol = champion_wm.get("viol")
     entry = copy.deepcopy(entry_snapshot) if entry_snapshot else copy.deepcopy(champion_snapshot)
     if isinstance(entry, dict) and "serving_width" in entry and "qps_per_card" in entry:
@@ -658,9 +509,6 @@ def build_operating_point(
 
     op: Dict[str, Any] = {
         "stage_id": str(spec.get("stage_id") or ""),
-        "objective": str(spec.get("objective") or "capacity").lower(),
-        "primary_tier": (spec.get("slo") or {}).get("primary_tier"),
-        "tiers_pct": dict((spec.get("slo") or {}).get("tiers_pct") or {}),
         "client_concurrency": declaration.get("client_concurrency"),
         "admission_per_replica": declaration.get("admission_per_replica"),
         "requests": n_requests,
@@ -684,59 +532,46 @@ def build_operating_point(
         "drift_threshold": gates["drift_threshold"],
         "eps": gates["eps"],
         "n_repeats": gates["n_repeats"],
-        "watermark_mode": watermark_mode,
-        "watermark_mode_requested": str((spec.get("gates") or {}).get("watermark_mode") or "auto"),
         "champion_snapshot": champion_snapshot,
-        "champion_watermark_baseline": copy.deepcopy(champion_snapshot),
-        "champion_p50_ttft_ms": snapshot.get("p50_ttft_ms"),
-        "champion_avg_itl_ms": snapshot.get("avg_itl_ms"),
-        "champion_avg_tpot_ms": snapshot.get("avg_tpot_ms"),
         "champion_viol": champion_viol,
         "champion_commit": champion_commit,
-        "tier_bests": {},
-        "open_loop": copy.deepcopy(spec.get("open_loop")),
+        "explore_best": None,
+        "track_regression_cap_pct": spec_gates(spec)["track_regression_cap_pct"],
         "traffic_mode": traffic_mode or str((spec.get("workload") or {}).get("workload_mode") or ""),
         "input_group": input_group,
-        "offered_qps": offered_qps,
         "schedule_id": schedule_id,
-        "offset": offset,
-        "calibration_id": calibration_id,
-        "calibration_state": calibration_state,
         "entry_snapshot": entry,
         "stage_entry_drain_ms": entry.get("drain_ms") if isinstance(entry, dict) else None,
         "created_ts": None,
     }
-    # A measured feasible baseline is a score floor even while external calibration is pending.
-    if op["objective"] == "goodput":
-        update_tier_bests(op, baseline_measurement, (effective.get("tiers") or {}).keys(),
-                          commit=champion_commit, origin="baseline")
+    # A baseline is a reference, never a verified candidate. A split baseline
+    # cannot block the first clean candidate just because its median passes.
+    windows = baseline_measurement.get("baseline_windows")
+    if windows is not None:
+        if not isinstance(windows, list) or len(windows) != 3:
+            raise RunSpecError("baseline requires three original windows")
+        op["baseline_windows"] = copy.deepcopy(windows)
+        op["baseline_all_feasible"] = all(compute_watermark(w, effective)["feasible"] for w in windows)
+        op["champion_all_feasible"] = op["baseline_all_feasible"]
+    op.setdefault("champion_all_feasible", champion_wm["feasible"])
     return op
 
 
-def update_tier_bests(
-    op: Dict[str, Any], measurement: Dict[str, Any], tiers: Iterable[str], *,
-    commit: str, change_digest: str = "", git_ref: str = "", origin: str = "confirmed",
+def update_exploration_best(
+    op: Dict[str, Any], measurement: Dict[str, Any], *, commit: str, change_digest: str, git_ref: str,
 ) -> None:
-    """Persist only the named, independently qualified tiers. Never change the live champion."""
-    effective = op["effective_slo"]
-    bests = op.setdefault("tier_bests", {})
-    snapshot = snapshot_from_measurement(measurement)
-    snapshot["serving_width"] = op.get("serving_width")
-    for name in tiers:
-        if name not in (effective.get("tiers") or {}):
-            continue
-        wm = compute_watermark(measurement, effective, tier=name)
-        score = (measurement.get("tier_goodput") or {}).get(name)
-        old = (bests.get(name) or {}).get("score")
-        if not wm["feasible"] or not _is_number(score) or score <= 0:
-            continue
-        if _is_number(old) and score <= old:
-            continue
-        bests[name] = {
-            "commit": commit, "git_ref": git_ref, "change_digest": change_digest,
-            "snapshot": copy.deepcopy(snapshot), "viol": wm["viol"],
-            "score": score, "origin": origin, "ts": None,
-        }
+    """Track the closest infeasible reserve only. Positive sub-gate gains stay in the ledger."""
+    wm = compute_watermark(measurement, op["effective_slo"])
+    ms = drain_ms_from_measurement(measurement)
+    if not wm["available"] or wm["feasible"] or ms is None:
+        return
+    previous = op.get("explore_best")
+    if previous and previous["viol"] <= wm["viol"]:
+        return
+    op["explore_best"] = {
+        "commit": commit, "git_ref": git_ref, "change_digest": change_digest,
+        "snapshot": snapshot_from_measurement(measurement), "viol": wm["viol"], "drain_ms": ms,
+    }
 
 
 def update_champion(
@@ -744,58 +579,25 @@ def update_champion(
     measurement: Dict[str, Any],
     *,
     commit: str = "",
-    change_digest: str = "",
-    confirmed_tiers: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Update champion snapshot + watermark fields after a confirmed ADOPT (§4.4.7)."""
-    snapshot = snapshot_from_measurement(measurement)
-    snapshot["serving_width"] = op.get("serving_width")
-    if _is_number(snapshot.get("qps")) and _is_number(op.get("serving_width")) and float(op["serving_width"]) > 0:
-        snapshot["qps_per_card"] = round(float(snapshot["qps"]) / float(op["serving_width"]), 6)
-    op["champion_snapshot"] = snapshot
-    op["champion_p50_ttft_ms"] = snapshot.get("p50_ttft_ms")
-    op["champion_avg_itl_ms"] = snapshot.get("avg_itl_ms")
-    op["champion_avg_tpot_ms"] = snapshot.get("avg_tpot_ms")
-    wm = compute_watermark(_champion_metrics(snapshot), op.get("effective_slo") or {})
-    op["champion_viol"] = wm.get("viol")
+    """A confirmed ADOPT alone changes the serving revision."""
+    refresh_champion_from_retest(op, measurement)
     op["champion_commit"] = commit or op.get("champion_commit") or ""
-    if op.get("watermark_mode") == "track" and wm.get("feasible"):
-        # First independently-confirmed feasible version promotes the stage into enforce mode.
-        op["watermark_mode"] = "enforce"
-    tier_bests = op.setdefault("tier_bests", {})
-    if str(op.get("objective") or "capacity") == "capacity":
-        tier = op.get("primary_tier") or "capacity"
-        tier_bests[tier] = {
-            "commit": commit,
-            "change_digest": change_digest,
-            "snapshot": copy.deepcopy(snapshot),
-            "viol": wm.get("viol"),
-            "score": snapshot.get("qps_per_card"),
-            "ts": None,
-        }
-    else:
-        # A primary win does not imply that a secondary win reproduced.
-        names = confirmed_tiers if confirmed_tiers is not None else [op.get("primary_tier")]
-        update_tier_bests(op, measurement, names, commit=commit, change_digest=change_digest)
     return op
 
 
 def refresh_champion_from_retest(op: Dict[str, Any], measurement: Dict[str, Any]) -> Dict[str, Any]:
-    """Refresh champion metrics from a drift retest without any ADOPT side effects.
-
-    Retargeting the champion snapshot is calibration, not an adoption: watermark_mode,
-    tier_bests, commit and the frozen entry snapshot stay untouched (§4.4.8②).
-    """
+    """Use the same current reference for calibration and adoption. Preserve the entry snapshot."""
     snapshot = snapshot_from_measurement(measurement)
     snapshot["serving_width"] = op.get("serving_width")
-    if _is_number(snapshot.get("qps")) and _is_number(op.get("serving_width")) and float(op["serving_width"]) > 0:
-        snapshot["qps_per_card"] = round(float(snapshot["qps"]) / float(op["serving_width"]), 6)
+    if _is_number(snapshot.get("qps")) and _is_number(op.get("serving_width")) and op["serving_width"] > 0:
+        snapshot["qps_per_card"] = round(snapshot["qps"] / op["serving_width"], 6)
+    wm = compute_watermark(snapshot, op["effective_slo"])
+    if snapshot["drain_ms"] is None or not wm["feasible"]:
+        raise RunSpecError("only validated, feasible measurements can refresh the champion")
     op["champion_snapshot"] = snapshot
-    op["champion_p50_ttft_ms"] = snapshot.get("p50_ttft_ms")
-    op["champion_avg_itl_ms"] = snapshot.get("avg_itl_ms")
-    op["champion_avg_tpot_ms"] = snapshot.get("avg_tpot_ms")
-    wm = compute_watermark(_champion_metrics(snapshot), op.get("effective_slo") or {})
-    op["champion_viol"] = wm.get("viol")
+    op["champion_viol"] = wm["viol"]
+    op["champion_all_feasible"] = True
     return op
 
 
@@ -824,24 +626,17 @@ def combine_repeat_measurements(windows: Sequence[Dict[str, Any]]) -> Dict[str, 
         if vals:
             mid = len(vals) // 2
             out[key] = (vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2.0)
+    # Only raw windows have aliases. Using a partial median for them would corrupt the comparison.
+    out.pop("drain_ms", None)
+    out.pop("drain_sec", None)
     # Never advertise a clean aggregate if a single window reported a request error.
     for key in ("errors", "error_rate"):
         values = [w.get(key) for w in windows]
         out[key] = max(values) if all(_is_number(v) for v in values) else None
-    for key in ("tier_goodput", "tier_pass_count", "tier_pass_rate"):
-        dict_windows = [w.get(key) for w in windows if isinstance(w.get(key), dict)]
-        if dict_windows:
-            merged: Dict[str, Any] = {}
-            for tier_name in set().union(*[set(d.keys()) for d in dict_windows]):
-                vals = sorted(float(d[tier_name]) for d in dict_windows if _is_number(d.get(tier_name)))
-                if vals:
-                    mid = len(vals) // 2
-                    merged[tier_name] = (vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2.0)
-            out[key] = merged
-    # Never publish a percentile or score obtained from only the successful repeats.
+    # Never publish a percentile or drain obtained from only the successful repeats.
     if any(w.get("errors") or w.get("error_rate") for w in windows):
         for key in ("p50_ttft_ms", "avg_tpot_ms", "p95_ttft_ms", "p95_tpot_ms",
-                    "e2e_p95_ms", "tier_goodput", "tier_pass_count", "tier_pass_rate"):
+                    "e2e_p95_ms"):
             out[key] = None
         out["stream_metrics_available"] = False
     out["n_repeats"] = len(windows)
@@ -854,63 +649,6 @@ def combine_repeat_measurements(windows: Sequence[Dict[str, Any]]) -> Dict[str, 
 # Gate decision (§4.4.6)
 # ---------------------------------------------------------------------------
 
-def _evaluate_tiers(
-    measurement: Dict[str, Any],
-    operating_point: Dict[str, Any],
-    effective: Dict[str, Any],
-    *,
-    gain_multiplier_pct: float,
-    stability_ok: bool,
-) -> Dict[str, Any]:
-    """Per-tier verdicts for multi-tier goodput contracts (§4.4.6 multi-tier records)."""
-    out: Dict[str, Any] = {}
-    tiers = effective.get("tiers") or {}
-    if not tiers:
-        return out
-    primary = operating_point.get("primary_tier") or effective.get("primary_tier")
-    champion = _champion_metrics(operating_point.get("champion_snapshot") or {})
-    baseline = _champion_metrics(operating_point.get("champion_watermark_baseline") or champion)
-    for name in tiers:
-        wm = compute_watermark(measurement, effective, tier=name)
-        tier_scores = measurement.get("tier_goodput")
-        score = tier_scores.get(name) if isinstance(tier_scores, dict) else None
-        best = (operating_point.get("tier_bests") or {}).get(name) or {}
-        champion_score = best.get("score")
-        # A primary-only win may have passed a secondary tier in just one window.
-        # Never use that unconfirmed number as the next secondary tier's score floor.
-        reference = champion if name == primary else baseline
-        current = compute_watermark(reference, effective, tier=name)
-        scores = reference.get("tier_goodput")
-        current_score = scores.get(name) if isinstance(scores, dict) else None
-        if current["feasible"] and _is_number(current_score):
-            champion_score = max(current_score, champion_score) if _is_number(champion_score) else current_score
-        feasible = bool(wm.get("feasible") and stability_ok)
-        gain_pct = None
-        gain_ok = False
-        if _is_number(score) and _is_number(champion_score) and float(champion_score) > 0:
-            gain_pct = round((float(score) / float(champion_score) - 1.0) * 100.0, 4)
-            gain_ok = bool(
-                float(score) >= float(champion_score) * (1.0 + gain_multiplier_pct / 100.0)
-                and float(score) > float(champion_score)
-            )
-        first = champion_score is None and current["available"] and not current["feasible"]
-        eligible = bool(feasible and _is_number(score) and score > 0 and (first or gain_ok))
-        out[name] = {
-            "limits": effective_slo_limits(effective, tier=name),
-            "viol": wm.get("viol"),
-            "feasible": feasible,
-            "score": score,
-            "champion_score": champion_score,
-            "gain_pct": gain_pct,
-            "gain_ok": gain_ok,
-            "eligible": eligible,
-            "watermark_margin_pct": wm.get("watermark_margin_pct"),
-            "violations": wm.get("violations") or [],
-            "missing_metrics": wm.get("missing_metrics") or [],
-        }
-    return out
-
-
 def evaluate_watermark_decision(
     measurement: Dict[str, Any],
     operating_point: Dict[str, Any],
@@ -918,117 +656,52 @@ def evaluate_watermark_decision(
     quality_ok: bool = True,
     stability_ok: bool = True,
 ) -> Dict[str, Any]:
-    """Pure watermark/Speed-gate decision for one complete measurement window.
+    """Score one clean block. Only the live calibrated reference can set the gain floor."""
+    effective = operating_point["effective_slo"]
+    wm = compute_watermark(measurement, effective)
+    champion = operating_point.get("champion_snapshot") or {}
+    ref = compute_watermark(champion, effective)
+    ms = drain_ms_from_measurement(measurement)
+    best_ms = champion.get("drain_ms")
+    result = dict(wm, gain_pct=None,
+                  gain_ok=False, drain_ms=ms, champion_drain_ms=best_ms, boundary_retry=False)
 
-    Returns one of ``VERIFY`` (candidate qualifies for the independent confirmation window),
-    ``RESERVE`` (exploration reserve), ``REJECT``, ``INVALID`` (instrument/metric failure) or
-    ``ERROR`` (candidate quality failure).  ``ADOPT`` is only produced after a VERIFY candidate
-    reproduces its result in the independent confirmation window (see hotswap).
-    """
-    effective = operating_point.get("effective_slo") or {}
-    tier = operating_point.get("primary_tier")
-    wm = compute_watermark(measurement, effective, tier=tier)
-    mode = str(operating_point.get("watermark_mode") or "track")
-    eps = float(operating_point.get("eps") or 2.0)
-    g = float(operating_point["g"]) if _is_number(operating_point.get("g")) else 3.0
-    result: Dict[str, Any] = {
-        "watermark_mode": mode,
-        "viol": wm.get("viol"),
-        "feasible": wm.get("feasible"),
-        "watermark_margin_pct": wm.get("watermark_margin_pct"),
-        "violations": wm.get("violations") or [],
-        "missing_metrics": wm.get("missing_metrics") or [],
-        "gain_pct": None,
-        "gain_ok": False,
-        "score": None,
-        "champion_score": None,
-    }
+    def finish(decision: str, reason: str) -> Dict[str, Any]:
+        return dict(result, decision=decision, reason=reason, qualified=decision == "VERIFY")
 
     if not quality_ok:
-        result.update(decision="ERROR", reason="Candidate failed the quality gate")
-        return result
-    if not wm.get("available"):
-        result.update(
-            decision="INVALID",
-            reason="Contract metrics unavailable: " + ", ".join(wm.get("missing_metrics") or []),
-        )
-        return result
+        return finish("ERROR", "Candidate failed the quality gate")
+    if not wm["available"] or not ref["available"] or ms is None or not _is_number(best_ms) or best_ms <= 0:
+        return finish("INVALID", "Incomplete duration or watermark evidence")
+    if not stability_ok:
+        result["feasible"] = False
+        return finish("REJECT", "Failed stability check")
 
-    score = score_from_measurement(measurement, operating_point)
-    champion_score = score_from_measurement(
-        _champion_metrics(operating_point.get("champion_snapshot") or {}), operating_point
-    )
-    if champion_score is None or champion_score <= 0:
-        champion_score = float(operating_point.get("baseline_qps_per_card") or 0.0) if str(operating_point.get("objective") or "capacity") == "capacity" else None
-    result["score"] = score
-    if score is None or score < 0:
-        result.update(decision="INVALID", reason="Missing or invalid objective score")
-        return result
+    gain = (best_ms / ms - 1.0) * 100.0
+    gain_ok = drain_gain_ok(ms, best_ms, operating_point["g"])
+    result.update(gain_pct=round(gain, 4), gain_ok=gain_ok)
+    first = not (ref["feasible"] and operating_point.get("champion_all_feasible", True))
+    if wm["feasible"]:
+        if first or gain_ok:
+            return finish("VERIFY", "Confirm first feasible result" if first else "Confirm drain gain")
+        if gain > 0:
+            return finish("RESERVE", "Positive drain gain below the noise gate")
+        return finish("REJECT", "No improvement over the current feasible reference")
 
-    feasible = bool(wm.get("feasible") and stability_ok)
-    result["feasible"] = feasible
-    champion_wm = compute_watermark(
-        _champion_metrics(operating_point.get("champion_snapshot") or {}), effective, tier=tier
-    )
-    champion_viol = champion_wm.get("viol")
-    result["tiers"] = _evaluate_tiers(
-        measurement, operating_point, effective,
-        gain_multiplier_pct=g, stability_ok=stability_ok,
-    )
-
-    # Track describes calibration, not permission to replace an already feasible result.
-    # Use the stronger of the live and historical feasible primary scores after drift.
-    saved = (operating_point.get("tier_bests") or {}).get(tier or "capacity") or {}
-    if _is_number(saved.get("score")) and saved["score"] > 0:
-        if not champion_wm["feasible"] or champion_score is None:
-            champion_score = saved["score"]
-        else:
-            champion_score = max(champion_score, saved["score"])
-    result["champion_score"] = champion_score
-    if champion_score is not None and champion_score > 0:
-        result["gain_pct"] = round(((score / champion_score) - 1.0) * 100.0, 4)
-        result["gain_ok"] = bool(score >= champion_score * (1.0 + g / 100.0) and score > champion_score)
-    if mode == "track" and not champion_wm["feasible"] and not saved:
-        if not champion_wm["available"]:
-            result.update(decision="INVALID", reason="Champion watermark is unavailable")
-            return result
-        if feasible and score > 0:
-            result.update(decision="VERIFY", reason="First feasible result needs independent confirmation")
-            return result
-        # Keep improving but still infeasible candidates in reserve.
-        improved = False
-        if champion_viol is not None and champion_viol > 0 and wm.get("viol") is not None:
-            improved = ((champion_viol - float(wm["viol"])) / champion_viol * 100.0) > eps
-        entry_drain = operating_point.get("stage_entry_drain_ms") or (operating_point.get("entry_snapshot") or {}).get("drain_ms")
-        drain = measurement.get("drain_ms", measurement.get("latency_ms"))
-        cap = float(operating_point.get("track_regression_cap_pct") or 25.0)
-        drain_ok = True
-        if _is_number(entry_drain) and float(entry_drain) > 0 and _is_number(drain):
-            drain_ok = ((float(drain) - float(entry_drain)) / float(entry_drain) * 100.0) <= cap
-        if improved and drain_ok and stability_ok:
-            result.update(decision="RESERVE", reason="viol improved by more than eps but is still above the watermark")
-        else:
-            result.update(decision="REJECT", reason="Candidate is infeasible under the frozen watermark")
-        return result
-
-    # A feasible incumbent needs a reproducible gain under either calibration mode.
-    if not feasible:
-        if wm.get("viol") is not None and float(wm["viol"]) <= 1.0 + eps / 100.0:
-            result.update(decision="RESERVE", reason="Near-line candidate retained in exploration reserve; hard limit still exceeded")
-        else:
-            result.update(decision="REJECT", reason="Candidate is infeasible under the enforced watermark")
-        return result
-    if result["gain_ok"]:
-        result.update(decision="VERIFY", reason="Feasible with gain above g; schedule the independent confirmation window")
-        return result
-    result.update(
-        decision="RESERVE",
-        reason=(
-            f"Feasible but gain {result['gain_pct']}% is below the noise gate g={g}%; "
-            "retain as exploration reserve / re-test within budget"
-        ),
-    )
-    return result
+    eps = operating_point["eps"]
+    if first:
+        entry_ms = operating_point["stage_entry_drain_ms"]
+        cap = operating_point["track_regression_cap_pct"]
+        if ms > entry_ms * (1.0 + cap / 100.0):
+            return finish("REJECT", "Exceeded the frozen exploration regression budget")
+    if (first or gain_ok) and wm["viol"] <= 1.0 + eps / 100.0:
+        result["boundary_retry"] = True
+        return finish("RESERVE", "Near the limit. A fresh screen is required before confirmation")
+    if first and wm["viol"] < ref["viol"] * (1.0 - eps / 100.0):
+        return finish("RESERVE", "Closer to the watermark under the exploration budget")
+    if gain > 0 and wm["viol"] <= 1.0 + eps / 100.0:
+        return finish("RESERVE", "Near the limit with a small positive gain")
+    return finish("REJECT", "Frozen watermark exceeded")
 
 
 def _failure_kind(row: Dict[str, Any]) -> Tuple[str, str]:
@@ -1070,16 +743,10 @@ def instrument_self_check(measurement: Dict[str, Any], operating_point: Dict[str
     if not _is_number(width) or width < 1 or measurement.get("serving_width") != width:
         reasons.append("missing or mismatched serving_width")
     effective = operating_point.get("effective_slo") or {}
-    elapsed = measurement.get("elapsed_s")
-    latency = measurement.get("latency_ms")
-    if not _is_number(latency) or latency <= 0:
-        reasons.append("missing or invalid latency_ms")
-    if effective.get("tiers") or elapsed is not None:
-        if not _is_number(elapsed) or elapsed <= 0 or round(elapsed * 1000, 2) != latency:
-            reasons.append("missing or inconsistent window duration")
+    if drain_ms_from_measurement(measurement) is None:
+        reasons.append("missing or inconsistent window duration")
 
-    # Closed-loop stores rows in client_telemetry, open-loop returns them at the top level.
-    telemetry = measurement.get("client_telemetry", measurement)
+    telemetry = measurement.get("client_telemetry")
     rows = telemetry.get("request_samples") if isinstance(telemetry, dict) else None
     if not isinstance(rows, list) or not rows or len(rows) != n or not all(isinstance(r, dict) for r in rows):
         return result("INVALID", reasons + ["missing or incomplete per-request evidence"])
@@ -1179,18 +846,13 @@ def instrument_self_check(measurement: Dict[str, Any], operating_point: Dict[str
         for metric in effective_slo_limits(effective):
             if observed[metric] != measurement.get(metric):
                 reasons.append(f"{metric} disagrees with per-request evidence")
-        if effective.get("tiers"):
-            verified = compute_tier_goodput(rows, effective, elapsed)
-            for key in ("tier_goodput", "tier_pass_count"):
-                if verified[key] != measurement.get(key):
-                    reasons.append(f"{key} disagrees with per-request evidence")
     return result("INVALID" if reasons else None, reasons)
 
 
 def inspect_window_failures(windows: Sequence[Dict[str, Any]], op: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Check every repeat before scoring. Broken evidence outranks an otherwise credible rejection."""
     if not windows or len(windows) != op.get("n_repeats", len(windows)):
-        return {"decision": "INVALID", "reason": "Incomplete measurement block", "qualified_tiers": [],
+        return {"decision": "INVALID", "reason": "Incomplete measurement block", "qualified": False, "boundary_retry": False,
                 "evidence_valid": False, "service_failure": False, "feasible": False}
     checks = [instrument_self_check(w, op) for w in windows]
     for decision in ("INVALID", "ISOLATE", "REJECT"):
@@ -1206,43 +868,23 @@ def inspect_window_failures(windows: Sequence[Dict[str, Any]], op: Dict[str, Any
                     "reason_code": check["reasons"][0], "failed_window": index,
                     "service_failure": check["service_failure"], "evidence_valid": check["evidence_valid"],
                     "window_evidence": summary, "error_types": check["error_types"],
-                    "feasible": False, "qualified_tiers": []}
+                    "feasible": False, "qualified": False, "boundary_retry": False}
     return None
 
 
 def evaluate_window_block(windows: Sequence[Dict[str, Any]], op: Dict[str, Any]) -> Dict[str, Any]:
-    """Check raw evidence before aggregation. Gains use medians, hard SLOs apply to every window."""
+    """Take the median drain, but never allow medians to hide an over-limit repeat."""
     failure = inspect_window_failures(windows, op)
     if failure:
         return failure
-    verdict = evaluate_watermark_decision(combine_repeat_measurements(windows), op)
+    summary = combine_repeat_measurements(windows)
+    # The maximum of each constrained statistic enforces both limits in every raw window.
+    # Preserve unmodified raw windows and median summaries in the trial telemetry.
+    for key in effective_slo_limits(op["effective_slo"]):
+        summary[key] = max(w[key] for w in windows)
+    verdict = evaluate_watermark_decision(summary, op)
     verdict.update(evidence_valid=True, service_failure=False)
-    primary = op.get("primary_tier") or "capacity"
-    qualified = set()
-    if verdict["decision"] == "VERIFY":
-        qualified.add(primary)
-    if verdict["decision"] not in ("ERROR", "INVALID"):
-        for name, detail in verdict.get("tiers", {}).items():
-            if name != primary and detail["eligible"]:
-                qualified.add(name)
-    for name in list(qualified):
-        if not all(compute_watermark(w, op["effective_slo"], tier=name)["feasible"] for w in windows):
-            qualified.remove(name)
-            if name == primary:
-                verdict.update(decision="REJECT", reason="Repeated window violates the primary SLO")
-            if name in verdict.get("tiers", {}):
-                verdict["tiers"][name].update(eligible=False, feasible=False)
-    verdict["qualified_tiers"] = sorted(qualified)
     return verdict
-
-
-def minimum_watermark_margin_pct(operating_point: Dict[str, Any]) -> Optional[float]:
-    wm = compute_watermark(
-        _champion_metrics(operating_point.get("champion_snapshot") or {}),
-        operating_point.get("effective_slo") or {},
-        tier=operating_point.get("primary_tier"),
-    )
-    return wm.get("watermark_margin_pct")
 
 
 # ---------------------------------------------------------------------------
@@ -1307,8 +949,6 @@ def build_trial_record(
         "p95_tpot_ms": snap.get("p95_tpot_ms"),
         "output_tok_s": snap.get("output_tok_s"),
         "total_tok_s": snap.get("total_tok_s"),
-        "tier_goodput": snap.get("tier_goodput"),
-        "tier_pass_count": snap.get("tier_pass_count"),
         "golden": dict(golden or {}),
         "samples_path": measurement.get("samples_path") or "",
         "n_repeats": measurement.get("n_repeats", operating_point.get("n_repeats")),
@@ -1322,10 +962,7 @@ def build_trial_record(
         "input_order_digest": input_order_digest,
         "reference_id": reference_id,
         "cache_policy": cache_policy,
-        "offered_qps": operating_point.get("offered_qps"),
-        "queue_growth_rps": measurement.get("queue_growth_rps"),
         "send_lag_ms": measurement.get("send_lag_ms"),
-        "drain_tail_ms": measurement.get("drain_tail_ms"),
         "requests": measurement.get("requests"),
         "errors": measurement.get("errors"),
         "error_rate": measurement.get("error_rate"),
@@ -1349,96 +986,29 @@ def build_trial_record(
 
 
 # ---------------------------------------------------------------------------
-# StageReport + stage gate (§4.5 / Appendix A.4)
+# Internal stage facts for the outer workflow (§4.5)
 # ---------------------------------------------------------------------------
-
-def load_external_check(path: str) -> Optional[Dict[str, Any]]:
-    if not path:
-        return None
-    fp = pathlib.Path(path)
-    if not fp.is_file():
-        return None
-    try:
-        data = json.loads(fp.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
-        return {"parse_error": f"{type(exc).__name__}: {exc}", "source_path": str(fp)}
-    if not isinstance(data, dict):
-        return {"parse_error": "external check must be a JSON object", "source_path": str(fp)}
-    data.setdefault("source_path", str(fp))
-    return data
-
-
-def _external_verdict(external: Optional[Dict[str, Any]]) -> Optional[str]:
-    if not external or external.get("parse_error"):
-        return None
-    raw = str(external.get("verdict") or "").upper()
-    if raw in ("PASS", "CONTINUE", "DEMOTE"):
-        return raw
-    for key in ("passed", "external_pass"):
-        if key in external:
-            return "PASS" if bool(external[key]) else "DEMOTE"
-    component_keys = ("quality_ok", "latency_ok", "stability_ok", "throughput_ok")
-    if any(k in external for k in component_keys):
-        # An incomplete external record cannot be turned into PASS: every component is required.
-        if not all(k in external for k in component_keys):
-            return None
-        quality = bool(external.get("quality_ok"))
-        latency = bool(external.get("latency_ok"))
-        stability = bool(external.get("stability_ok"))
-        throughput = bool(external.get("throughput_ok"))
-        if not (quality and stability):
-            return "DEMOTE"
-        if latency and throughput:
-            return "PASS"
-        if latency and not throughput:
-            return "CONTINUE"
-        return "DEMOTE"
-    return None
-
-
-def external_watermark_margin_pct(external: Optional[Dict[str, Any]]) -> Optional[float]:
-    """The external acceptance margin (minimum over contract metrics), when supplied."""
-    if not isinstance(external, dict):
-        return None
-    for key in ("watermark_margin_pct", "min_watermark_margin_pct"):
-        value = external.get(key)
-        if _is_number(value):
-            return float(value)
-    for key in ("watermark_margins_pct", "margins_pct", "watermark_margin_by_metric"):
-        value = external.get(key)
-        if isinstance(value, dict):
-            nums = [float(v) for v in value.values() if _is_number(v)]
-            if nums:
-                return min(nums)
-    return None
-
 
 def build_stage_report(
     *,
     spec: Dict[str, Any],
     operating_point: Dict[str, Any],
     board_summary: Dict[str, Any],
-    external_check: Optional[Dict[str, Any]] = None,
     drift_pct_record: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Stage exit report.  With no valid external evidence the verdict stays empty."""
-    champ = operating_point.get("champion_snapshot") or {}
-    wm = compute_watermark(
-        _champion_metrics(champ),
-        operating_point.get("effective_slo") or {},
-        tier=operating_point.get("primary_tier"),
-    )
-    floors = {"drain_ms": champ.get("drain_ms"), "qps_per_card": champ.get("qps_per_card"),
-              "p50_ttft_ms": champ.get("p50_ttft_ms"), "avg_itl_ms": champ.get("avg_itl_ms"),
-              "avg_tpot_ms": champ.get("avg_tpot_ms"), "p95_ttft_ms": champ.get("p95_ttft_ms"),
-              "p95_tpot_ms": champ.get("p95_tpot_ms"), "tier_goodput": champ.get("tier_goodput")}
-    verdict = _external_verdict(external_check)
-    stage_status = "complete" if verdict else "pending_external_validation"
+    """Report a fixed-C run. Only the outer workflow can validate a rate or change C."""
+    champ = operating_point["champion_snapshot"]
+    wm = compute_watermark(champ, operating_point["effective_slo"])
+    internal_feasible = wm["feasible"] and operating_point.get("champion_all_feasible", True)
     stop_reason = str(board_summary.get("stop_reason") or "")
     report: Dict[str, Any] = {
         "stage_id": str(spec.get("stage_id") or operating_point.get("stage_id") or board_summary.get("run_id") or ""),
-        "stage_status": stage_status,
-        "verdict": verdict,
+        "traffic_mode": "closed_loop",
+        "champion_commit": operating_point.get("champion_commit"),
+        "internal_feasible": internal_feasible,
+        "promotion_blocked": bool(board_summary.get("promotion_blocked")),
+        "workload": workload_from_spec(spec),
+        "input_order_digest": operating_point.get("input_order_digest"),
         "operating_point": {
             "client_concurrency": operating_point.get("client_concurrency"),
             "admission_per_replica": operating_point.get("admission_per_replica"),
@@ -1446,76 +1016,27 @@ def build_stage_report(
             "serving_width": operating_point.get("serving_width"),
             "drain_target_ms": operating_point.get("drain_target_ms"),
         },
-        **floors,
+        **{k: champ.get(k) for k in ("drain_ms", "qps", "qps_per_card", "output_tok_s",
+                                      "p50_ttft_ms", "avg_tpot_ms", "p95_ttft_ms", "p95_tpot_ms")},
         "watermark_margin_pct": wm.get("watermark_margin_pct"),
         "watermark_margin_by_metric": {
             v["metric"]: v.get("margin_pct") for v in (wm.get("violations") or [])
         },
         "watermark_violations": wm.get("violations") or [],
         "watermark_viol": wm.get("viol"),
-        "watermark_mode": operating_point.get("watermark_mode"),
-        "watermark_limits": effective_slo_limits(operating_point.get("effective_slo") or {}, tier=operating_point.get("primary_tier")),
+        "watermark_limits": effective_slo_limits(operating_point["effective_slo"]),
         "accepted_count": int(board_summary.get("accepted_count") or 0),
         "rejected_count": int(board_summary.get("rejected_count") or 0),
         "invalid_count": int(board_summary.get("invalid_count") or 0),
         "error_count": int(board_summary.get("error_count") or 0),
-        "tier_bests": copy.deepcopy(operating_point.get("tier_bests") or {}),
-        "queue_stability": board_summary.get("queue_stability"),
-        "verified_loads": board_summary.get("verified_loads") or [],
-        "holdout_results": board_summary.get("holdout_results") or [],
+        "reserve_count": int(board_summary.get("reserve_count") or 0),
         "device_hours": board_summary.get("device_hours"),
         "wall_minutes": board_summary.get("wall_minutes"),
         "model_calls": board_summary.get("model_calls"),
-        "time_to_first_pass": board_summary.get("time_to_first_pass"),
+        "time_to_first_adopt": board_summary.get("time_to_first_adopt"),
         "stop_reason": stop_reason,
         "checkpoint": str(board_summary.get("checkpoint") or ""),
         "rollback_ref": str(board_summary.get("rollback_ref") or ""),
         "drift_pct_record": list(drift_pct_record if drift_pct_record is not None else board_summary.get("drift_pct_record") or []),
-        "external_check": copy.deepcopy(external_check) if external_check else None,
-        "external_watermark_margin_pct": external_watermark_margin_pct(external_check),
-        "external_state": "verified" if verdict else "pending_external_validation",
     }
     return report
-
-
-def next_stage_run_spec(
-    spec: Dict[str, Any],
-    stage_report: Dict[str, Any],
-    *,
-    min_margin_pct_for_scale: float = 30.0,
-) -> Optional[Dict[str, Any]]:
-    """Produce the next stage's RunSpec without starting a campaign (§3.3 / §4.5).
-
-    * PASS with >=30% minimum watermark margin: C x 1.25, rounded up by replica admission.
-    * PASS with 0–30% margin: no automatic scale; caller may pick the same stage again.
-    * CONTINUE / DEMOTE or missing evidence: no next stage is emitted.
-    """
-    verdict = str(stage_report.get("verdict") or "").upper()
-    if verdict != "PASS":
-        return None
-    new_spec = copy.deepcopy(spec)
-    new_spec["spec_version"] = SPEC_VERSION
-    margin = stage_report.get("external_watermark_margin_pct")
-    if margin is None:
-        margin = stage_report.get("watermark_margin_pct")
-    if margin is None or float(margin) < min_margin_pct_for_scale:
-        return None
-    op = operating_point_declaration(spec)
-    client = int(op.get("client_concurrency") or 0)
-    admission = int(op.get("admission_per_replica") or 1) or 1
-    if client <= 0:
-        return None
-    raw_next = int(math.ceil(client * 1.25))
-    # round up to a whole number of replicas' admission budget.
-    new_client = int(math.ceil(raw_next / admission) * admission)
-    new_spec.setdefault("operating_point", {})["client_concurrency"] = new_client
-    new_spec["operating_point"]["requests"] = 5 * new_client
-    new_spec["operating_point"]["admission_per_replica"] = admission
-    old_stage = str(stage_report.get("stage_id") or spec.get("stage_id") or "stage")
-    new_spec["stage_id"] = f"{old_stage}-next-c{new_client}"
-    new_spec.pop("stage_entry_calibration", None)
-    return new_spec
-
-
-def stage_report_verdict_from_external(external: Optional[Dict[str, Any]]) -> Optional[str]:
-    return _external_verdict(external)

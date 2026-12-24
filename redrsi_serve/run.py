@@ -40,11 +40,10 @@ from redrsi_serve.run_spec import (
     build_operating_point,
     build_stage_report,
     derive_slo_targets,
-    load_external_check,
     load_run_spec,
-    next_stage_run_spec,
     operating_point_declaration,
     spec_budget,
+    spec_gates,
     workload_from_spec,
 )
 from redrsi_serve.workflow_evolution import WorkflowAndFleetEvolver
@@ -95,40 +94,6 @@ def _install_frozen_launch_keys(board: Any, run_spec: Optional[Dict[str, Any]]) 
     board.frozen_launch_keys = merged
 
 
-def _entry_calibration_view(run_spec: Dict[str, Any], args: argparse.Namespace, run_dir: pathlib.Path) -> Dict[str, Any]:
-    """Read a stage-entry external calibration snapshot; never modifies the contract limits."""
-    path = str(getattr(args, "entry_calibration", "") or "")
-    if not path:
-        default_fp = run_dir / "entry_calibration.json"
-        path = str(default_fp) if default_fp.is_file() else ""
-    data = load_external_check(path) if path else None
-    requested = str((run_spec.get("gates") or {}).get("watermark_mode") or "auto")
-    mode = "track"
-    state = "pending_external_validation"
-    calibration_id = ""
-    offset = None
-    if data and not data.get("parse_error"):
-        calibration_id = str(data.get("calibration_id") or data.get("id") or pathlib.Path(path).name)
-        # Unproven calibration is not trusted: both flags must be explicitly true.
-        stable = data.get("stable") is True and data.get("same_protocol") is True
-        state = "verified" if stable else "pending_external_validation"
-        if "offset" in data and isinstance(data["offset"], (int, float)):
-            offset = float(data["offset"])
-        elif isinstance(data.get("external_ms"), (int, float)) and isinstance(data.get("internal_ms"), (int, float)):
-            offset = round(float(data["external_ms"]) - float(data["internal_ms"]), 4)
-        if stable:
-            given = str(data.get("watermark_mode") or "").lower()
-            if given in ("track", "enforce"):
-                mode = given
-            elif "passed" in data or "verdict" in data:
-                mode = "enforce" if (bool(data.get("passed")) or str(data.get("verdict")).upper() == "PASS") else "track"
-    if requested in ("track", "enforce"):
-        mode = requested
-        if not data:
-            state = "forced_debug_mode"
-    return {"watermark_mode": mode, "calibration_state": state, "calibration_id": calibration_id, "offset": offset}
-
-
 def _baseline_measurement_from_init(init_info: Dict[str, Any], run_spec: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     decl = operating_point_declaration(run_spec)
     ms = float(init_info.get("baseline_ms") or 0.0)
@@ -150,23 +115,23 @@ def _baseline_measurement_from_init(init_info: Dict[str, Any], run_spec: Optiona
         "samples_path": init_info.get("baseline_samples_path") or "",
         "n_repeats": 1,
         "input_order_digest": init_info.get("baseline_input_order_digest") or "",
-        "tier_goodput": init_info.get("baseline_tier_goodput"),
-        "tier_pass_count": init_info.get("baseline_tier_pass_count"),
     }
+    if "baseline_windows" in init_info:
+        out["baseline_windows"] = init_info["baseline_windows"]
     out["qps_per_card"] = None
     return out
 
 
-def _finalize_stage_report(board: SharedOptimizationBoard, run_spec: Dict[str, Any], args: argparse.Namespace) -> None:
-    """Write the stage exit report (and a next-stage RunSpec file only, never start it)."""
+def _finalize_stage_report(board: SharedOptimizationBoard, run_spec: Dict[str, Any]) -> None:
+    """Export the current closed-loop evidence for the external workflow."""
     if board.operating_point is None:
         return
     full = board.full_dict()
     accepted = list(board.accepted_ledger)
-    first_pass = None
+    first_adopt = None
     if accepted:
         first = min(accepted, key=lambda r: r.seq_id)
-        first_pass = {
+        first_adopt = {
             "seq_id": first.seq_id,
             "wall_sec": round(max(0.0, float(first.finished_ts) - float(board.started_at)), 1),
         }
@@ -179,43 +144,21 @@ def _finalize_stage_report(board: SharedOptimizationBoard, run_spec: Dict[str, A
         "wall_minutes": round(float(full.get("wall_sec") or 0.0) / 60.0, 2),
         "device_hours": round(float((full.get("gpu_lock") or {}).get("gpu_busy_total_s") or 0.0) / 3600.0, 4),
         "model_calls": sum(int(a.get("llm_calls") or 0) for a in (full.get("agents") or [])),
-        "time_to_first_pass": first_pass,
+        "time_to_first_adopt": first_adopt,
         "stop_reason": full.get("stop_reason") or "",
         "checkpoint": str(board.board_file),
         "rollback_ref": board.current_commit,
         "drift_pct_record": list(board.drift_pct_record),
-        "queue_stability": None,
-        "verified_loads": [{
-            "client_concurrency": board.operating_point.get("client_concurrency"),
-            "serving_width": board.operating_point.get("serving_width"),
-        }],
-        "holdout_results": [],
+        "reserve_count": board.reserve_count,
+        "promotion_blocked": board.promotion_blocked,
     }
-    external_path = str(getattr(args, "external_check", "") or "")
-    if not external_path:
-        default_fp = board.run_dir / "external_check.json"
-        external_path = str(default_fp) if default_fp.is_file() else ""
-    external = load_external_check(external_path) if external_path else None
     report = build_stage_report(
         spec=run_spec,
         operating_point=board.operating_point,
         board_summary=summary,
-        external_check=external,
         drift_pct_record=list(board.drift_pct_record),
     )
     board.set_stage_report(report)
-    nxt = next_stage_run_spec(run_spec, report)
-    try:
-        if nxt is not None:
-            (board.run_dir / "next_stage_run_spec.json").write_text(
-                json.dumps(nxt, ensure_ascii=False, indent=2), encoding="utf-8"
-            )
-        else:
-            stale = board.run_dir / "next_stage_run_spec.json"
-            if stale.is_file():
-                stale.unlink()
-    except OSError:
-        pass
 
 
 def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) -> int:
@@ -228,8 +171,11 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
     if not model_path.exists():
         raise FileNotFoundError(f"Model path does not exist: {model_path}")
     run_spec: Optional[Dict[str, Any]] = None
-    if getattr(args, "run_spec", ""):
-        run_spec = load_run_spec(args.run_spec)
+    spec_path = getattr(args, "run_spec", "")
+    if not spec_path and args.resume_dir and (run_dir / "run_spec.json").is_file():
+        spec_path = str(run_dir / "run_spec.json")
+    if spec_path:
+        run_spec = load_run_spec(spec_path)
         _apply_run_spec_to_args(args, run_spec)
 
     resuming = bool(args.resume_dir)
@@ -304,6 +250,8 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
         board.engine_internal_only = True
     if restored:
         restored_spec = copy.deepcopy(board.run_spec)
+        if restored_spec is not None and run_spec is None:
+            raise RunSpecError("The frozen RunSpec is missing. Supply the original --run-spec to resume.")
         if run_spec is not None:
             if restored_spec is None:
                 msg = "Cannot attach a RunSpec to a restored legacy run; start a new stage instead (stage transitions must relock the baseline)."
@@ -317,11 +265,11 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
     if run_spec is not None:
         board.set_run_spec(run_spec)
         _install_frozen_launch_keys(board, run_spec)
-        engine.operating_point = board.operating_point
-    elif board.run_spec is not None:
-        # Resume preserves the frozen contract; do not let an agent alter it.
-        engine.run_spec = board.run_spec
-        engine.slo_targets = derive_slo_targets(board.run_spec)
+        if restored:
+            op = board.operating_point
+            # Existing v1.2 checkpoints predate the persisted exploration cap.
+            op["track_regression_cap_pct"] = spec_gates(run_spec)["track_regression_cap_pct"]
+            op["effective_slo"] = derive_slo_targets(run_spec)["effective_slo"]
         engine.operating_point = board.operating_point
 
     scenario_id = compute_scenario_id(
@@ -428,9 +376,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
             )
 
         if run_spec is not None and not restored and board.operating_point is None:
-            import math as _math
             width = int(engine._current_serving_width())
-            cal = _entry_calibration_view(run_spec, args, run_dir)
             baseline_meas = _baseline_measurement_from_init(init_info, run_spec)
             declared_width = operating_point_declaration(run_spec).get("expected_serving_width")
             if declared_width is not None and int(declared_width) != width:
@@ -440,8 +386,6 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
                 )
                 board.request_failure(msg)
                 raise RunSpecError(msg)
-            wl = workload_from_spec(run_spec)
-            offered = (run_spec.get("open_loop") or {}).get("initial_qps") if isinstance(run_spec.get("open_loop"), dict) else None
             effective_spec = copy.deepcopy(run_spec)
             decl = effective_spec.setdefault("operating_point", {})
             decl.setdefault("client_concurrency", int(args.speed_concurrency))
@@ -454,24 +398,18 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
                 baseline_measurement=baseline_meas,
                 baseline_request_latencies_ms=init_info.get("baseline_request_latencies_ms"),
                 baseline_run_drains_ms=init_info.get("baseline_run_drains_ms"),
-                watermark_mode=cal["watermark_mode"],
-                offset=cal["offset"],
-                calibration_id=cal["calibration_id"],
-                calibration_state=cal["calibration_state"],
-                traffic_mode=str(wl.get("workload_mode") or ""),
+                traffic_mode="closed_loop",
                 input_group=str(engine.slo_contract.get("input_len_profile") or ""),
-                offered_qps=float(offered) if isinstance(offered, (int, float)) else None,
                 schedule_id=(str(engine.slo_contract.get("workload_mode") or "") + f"-c{operating_point_declaration(run_spec).get('client_concurrency')}"),
                 champion_commit=str(init_info.get("commit") or ""),
                 input_order_digest=str(init_info.get("baseline_input_order_digest") or ""),
             )
-            op["entry_calibration"] = cal
             board.set_operating_point(op)
             engine.operating_point = board.operating_point
             print(
                 f"[RedRSI-Serve] OperatingPoint locked: width={width} C={op.get('client_concurrency')} "
                 f"g={op.get('g')}% eps={op.get('eps')}% drift_threshold={op.get('drift_threshold')}% "
-                f"n_repeats={op.get('n_repeats')} watermark_mode={op.get('watermark_mode')} "
+                f"n_repeats={op.get('n_repeats')} "
                 f"baseline_ttft={op.get('baseline_p50_ttft_ms')}ms drain_target={op.get('drain_target_ms')}ms",
                 flush=True,
             )
@@ -550,7 +488,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
                 pass
         if run_spec is not None and board.operating_point is not None:
             try:
-                _finalize_stage_report(board, run_spec, args)
+                _finalize_stage_report(board, run_spec)
                 print(f"[RedRSI-Serve] StageReport written -> {run_dir / 'stage_report.json'}", flush=True)
             except Exception as stage_exc:
                 print(f"[RedRSI-Serve] StageReport finalization failed: {type(stage_exc).__name__}: {stage_exc}", flush=True)
@@ -903,8 +841,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--launch-cmd", default="", help="Optional custom launch command")
     p_start.add_argument("--launch-json", default="", help="Optional JSON dict of initial deployment overrides")
     p_start.add_argument("--run-spec", default="", help="Frozen 红藤 RunSpec JSON (SLO/workload/operating point/gates/budget); freezes the working point")
-    p_start.add_argument("--entry-calibration", "--stage-entry-calibration", dest="entry_calibration", default="", help="Optional stage-entry external calibration JSON (read-only; resolves watermark_mode/offset)")
-    p_start.add_argument("--external-check", "--stage-external-check", dest="external_check", default="", help="Optional stage-exit external acceptance JSON used for StageReport.verdict/PASS-CONTINUE-DEMOTE")
     p_start.add_argument("--runs-root", default="./runs", help="Parent directory for run artifacts (default: ./runs)")
     p_start.add_argument("--run-dir", default="", help="Explicit run directory path (default: ./runs/redrsi-<timestamp>)")
     p_start.add_argument("--resume-dir", default="", help="Existing run directory to resume from accepted commit & ledger")

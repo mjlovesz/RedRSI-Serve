@@ -12,24 +12,36 @@ from unittest.mock import Mock, patch
 from redrsi_serve.async_benchmark import _input_digests, summarize_request_samples
 from redrsi_serve.board import PatchRequest, SharedOptimizationBoard
 from redrsi_serve.run_spec import (
-    RunSpecError, build_operating_point, combine_repeat_measurements, compute_tier_goodput,
-    effective_slo_from_spec, evaluate_window_block, instrument_self_check, validate_run_spec,
+    RunSpecError, build_operating_point, combine_repeat_measurements,
+    compute_watermark, effective_slo_from_spec, evaluate_window_block, instrument_self_check,
+    drain_ms_from_measurement, validate_run_spec, build_stage_report, update_champion,
+    refresh_champion_from_retest, operating_point_declaration,
 )
 from redrsi_serve.runtime.evaluation import EngineEvaluationMixin
 from redrsi_serve.runtime.hotswap import EngineHotSwapMixin
 
 
 SPEC = {
-    "spec_version": "1.1", "objective": "goodput",
-    "slo": {"p95_ttft_ms": 5000, "p95_tpot_ms": 12,
-            "tiers_pct": {"standard": 0, "elastic": 20}, "primary_tier": "elastic"},
+    "spec_version": "1.3",
+    "slo": {
+        "watermark": {"p50_ttft_ms": 5000, "avg_tpot_ms": 12},
+    },
     "operating_point": {"client_concurrency": 2, "requests": 10, "expected_serving_width": 16},
     "workload": {"isl": 3, "osl": 2048},
 }
 INPUTS = [[10, 11, i] for i in range(10)]
 
 
-def window(rate=330, tpot=11.0, inputs=INPUTS, arrival=None):
+def drain_of(rate):
+    """Window drain_ms for the default 10-request window at the given token rate."""
+    return round(len(INPUTS) * 2048 * 1000 / rate, 2)
+
+
+def single_tier_spec():
+    return copy.deepcopy(SPEC)
+
+
+def window(rate=330, tpot=11.0, inputs=INPUTS, spec=SPEC):
     elapsed = len(inputs) * 2048 / rate
     digest, hashes = _input_digests(inputs)
     rows = [
@@ -39,22 +51,18 @@ def window(rate=330, tpot=11.0, inputs=INPUTS, arrival=None):
         for i, h in enumerate(hashes)
     ]
     evidence = dict(input_order_digest=digest, input_sha256=hashes, request_samples=rows)
-    data = dict(latency_ms=round(1000 * elapsed, 2), elapsed_s=elapsed, drain_sec=round(elapsed, 3),
+    data = dict(latency_ms=round(1000 * elapsed, 2), drain_sec=round(elapsed, 3),
                 qps=len(inputs) / elapsed, qps_per_card=len(inputs) / elapsed / 16, serving_width=16,
                 output_tok_s=rate, error_rate=0, errors=0, requests=len(inputs),
                 input_order_digest=digest, input_sha256=hashes)
     data.update(summarize_request_samples(rows))
-    data.update(compute_tier_goodput(rows, effective_slo_from_spec(SPEC), elapsed))
-    if arrival is None:
-        data["client_telemetry"] = evidence
-    else:
-        data.update(evidence, request_rate=arrival, plan_count=len(rows), queue_growth_rps=0)
+    data["client_telemetry"] = evidence
     return data
 
 
-def failed_window(*failures, inputs=INPUTS, arrival=None):
+def failed_window(*failures, inputs=INPUTS):
     """Generate a full denominator including failed rows, without token timings for HTTP refusals."""
-    data = window(inputs=inputs, arrival=arrival)
+    data = window(inputs=inputs)
     evidence = data.get("client_telemetry", data)
     rows = evidence["request_samples"]
     counts = {}
@@ -68,36 +76,45 @@ def failed_window(*failures, inputs=INPUTS, arrival=None):
         if isinstance(failure, int):
             rows[i]["http_status"] = failure
     data.update(summarize_request_samples(rows))
-    data.update(compute_tier_goodput(rows, effective_slo_from_spec(SPEC), data["elapsed_s"]))
     data.update(errors=len(failures), error_rate=len(failures) / len(rows), error_types=counts,
-                output_tok_s=sum(r["tokens"] for r in rows) / data["elapsed_s"])
+                output_tok_s=sum(r["tokens"] for r in rows) / (data["latency_ms"] / 1000.0))
     evidence["error_types"] = counts
     return data
 
 
 def point(baseline, spec=SPEC):
     return build_operating_point(spec, serving_width=16, baseline_measurement=baseline,
-                                 watermark_mode="track", champion_commit="base")
+                                 champion_commit="base")
 
 
 class PolicyTests(unittest.TestCase):
     def test_feasible_track_floor_and_gain(self):
         op = point(window(300))
-        self.assertEqual(op["tier_bests"]["standard"]["score"], 300)
+        self.assertEqual(op["champion_snapshot"]["drain_ms"], drain_of(300))
         for candidate in (225, 300, 305):
-            self.assertEqual(evaluate_window_block([window(candidate)], op)["qualified_tiers"], [])
-        self.assertEqual(evaluate_window_block([window(312)], op)["qualified_tiers"], ["elastic", "standard"])
+            self.assertEqual(evaluate_window_block([window(candidate)], op)["qualified"], False)
+        self.assertEqual(evaluate_window_block([window(312)], op)["qualified"], True)
 
     def test_first_feasible_track(self):
         op = point(window(330, 15))
-        self.assertFalse(op["tier_bests"])
-        self.assertEqual(evaluate_window_block([window(225, 13)], op)["qualified_tiers"], ["elastic"])
+        self.assertEqual(evaluate_window_block([window(225, 11)], op)["qualified"], True)
 
-    def test_capacity_track_floor(self):
-        spec = dict(SPEC, objective="capacity", slo={"p50_ttft_ms": 5000, "avg_tpot_ms": 12})
-        op = point(window(300), spec)
-        self.assertFalse(evaluate_window_block([window(225)], op)["qualified_tiers"])
-        self.assertEqual(evaluate_window_block([window(330)], op)["qualified_tiers"], ["capacity"])
+    def test_drain_is_the_only_score_and_qps_is_display_only(self):
+        w = window()
+        drain = drain_ms_from_measurement(w)
+        self.assertEqual(drain, w["latency_ms"])
+        self.assertAlmostEqual(w["qps"], len(INPUTS) * 1000 / drain, places=4)
+
+    def test_run_spec_contract_is_single_watermark(self):
+        validate_run_spec(single_tier_spec())
+        bad = single_tier_spec()
+        del bad["slo"]["watermark"]
+        with self.assertRaises(RunSpecError):
+            validate_run_spec(bad)
+        bad = single_tier_spec()
+        bad["slo"]["watermark"]["avg_tpot_ms"] = 0
+        with self.assertRaises(RunSpecError):
+            validate_run_spec(bad)
 
     def test_partial_tpot_is_never_a_percentile(self):
         w = window()
@@ -110,7 +127,7 @@ class PolicyTests(unittest.TestCase):
     def test_missing_or_inconsistent_evidence(self):
         op = point(window())
         for key in ("errors", "error_rate", "requests", "input_order_digest", "client_telemetry",
-                    "input_sha256", "elapsed_s", "serving_width", "tier_goodput"):
+                    "input_sha256", "serving_width"):
             with self.subTest(key=key):
                 bad = window()
                 del bad[key]
@@ -130,8 +147,8 @@ class PolicyTests(unittest.TestCase):
         windows = [window(), bad, window()]
         self.assertEqual(combine_repeat_measurements(windows)["errors"], 1)
         self.assertEqual(evaluate_window_block(windows, op)["decision"], "INVALID")
-        windows[1] = window(330, 13)
-        self.assertEqual(evaluate_window_block(windows, op)["qualified_tiers"], ["elastic"])
+        windows[1] = window(330, 11)
+        self.assertEqual(evaluate_window_block(windows, op)["qualified"], True)
 
     def test_service_refusals_are_valid_measurements(self):
         op = point(window())
@@ -143,7 +160,7 @@ class PolicyTests(unittest.TestCase):
                 result = evaluate_window_block([bad], op)
                 self.assertEqual(result["decision"], "REJECT")
                 self.assertEqual(result["reason_code"], "service_capacity_failure")
-                self.assertFalse(result["feasible"] or result["qualified_tiers"])
+                self.assertFalse(result["feasible"] or result["qualified"])
                 self.assertIsNone(bad["p95_ttft_ms"])
                 self.assertIsNone(bad["p95_tpot_ms"])
 
@@ -166,7 +183,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(verdict["decision"], "INVALID")
         self.assertEqual(verdict["failed_window"], 3)
 
-    def test_real_http_status_parsing_in_both_collectors(self):
+    def test_closed_collector_http_status(self):
         async def respond(*args, **kwargs):
             reader = asyncio.StreamReader()
             reader.feed_data(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
@@ -181,15 +198,15 @@ class PolicyTests(unittest.TestCase):
         engine.port, engine.speed_output_len, engine.launch_cfg = 0, 2048, {}
         engine._current_serving_width = lambda: 16
         engine._flush_cache = lambda: None
-        engine.slo_targets = {"objective": "goodput", "effective_slo": effective_slo_from_spec(SPEC)}
+        engine.slo_targets = {"effective_slo": effective_slo_from_spec(SPEC)}
         with tempfile.TemporaryDirectory() as tmp, patch("asyncio.open_connection", new=respond):
             engine.run_dir = pathlib.Path(tmp)
-            for measurement in (engine._run_speed_subset(INPUTS, 2), engine._run_open_loop_once(500, INPUTS)):
-                self.assertEqual(measurement["errors"], 10)
-                self.assertEqual(measurement["error_types"], {"HTTP_503": 10})
-                self.assertEqual(measurement["output_tok_s"], 0)
-                self.assertTrue(instrument_self_check(measurement, point(window()))["service_failure"])
-                self.assertIsNone(measurement["p95_tpot_ms"])
+            measurement = engine._run_speed_subset(INPUTS, 2)
+            self.assertEqual(measurement["errors"], 10)
+            self.assertEqual(measurement["error_types"], {"HTTP_503": 10})
+            self.assertEqual(measurement["output_tok_s"], 0)
+            self.assertTrue(instrument_self_check(measurement, point(window()))["service_failure"])
+            self.assertIsNone(measurement["p95_tpot_ms"])
 
     def test_transport_reset_and_timeout_at_collector(self):
         from redrsi_serve.async_benchmark import run_requests
@@ -200,11 +217,11 @@ class PolicyTests(unittest.TestCase):
                 _, _, info = asyncio.run(run_requests(INPUTS, 2, 2048, 0, "sglang"))
                 self.assertEqual(info["error_types"], {expected: len(INPUTS)})
                 self.assertFalse(info["stream_metrics_available"])
-    def test_collectors_emit_valid_closed_and_open_evidence(self):
+    def test_collectors_emit_valid_closed_evidence(self):
         async def fake_stream(*args, **kwargs):
-            await asyncio.sleep(0.002)
+            await asyncio.sleep(0.022)
             first = time.perf_counter()
-            await asyncio.sleep(0.003)
+            await asyncio.sleep(0.022)
             last = time.perf_counter()
             meta = {"cached_tokens": 0, "prompt_tokens": 3}
             return [(first, {"meta_info": dict(meta, completion_tokens=1)}),
@@ -215,23 +232,95 @@ class PolicyTests(unittest.TestCase):
         e.speed_output_len, e.port, e.launch_cfg = 2048, 0, {}
         e._flush_cache = lambda: None
         e._current_serving_width = lambda: 16
-        e.slo_targets = {"objective": "goodput", "effective_slo": effective_slo_from_spec(SPEC)}
+        e.slo_targets = {"effective_slo": effective_slo_from_spec(SPEC)}
         with tempfile.TemporaryDirectory() as run_dir, \
                 patch("redrsi_serve.async_benchmark.post_json_stream", new=fake_stream):
             e.run_dir = pathlib.Path(run_dir)
-            closed = e._run_speed_subset(INPUTS, 2)
-            opened = e._run_open_loop_once(500, INPUTS)
-            for measured in (closed, opened):
-                self.assertTrue(pathlib.Path(measured["samples_path"]).is_file())
-                check = instrument_self_check(measured, point(window()))
-                self.assertTrue(check["ok"], check["reasons"])
+            measured = e._run_speed_subset(INPUTS, 2)
+            self.assertTrue(pathlib.Path(measured["samples_path"]).is_file())
+            check = instrument_self_check(measured, point(window()))
+            self.assertTrue(check["ok"], check["reasons"])
 
-    def test_required_open_loop(self):
-        for block in ({}, {"required_for_delivery": True}, {"initial_qps": 0.2},
-                      {"sample_counts": [10]}, {"required_for_delivery": "false"}):
-            with self.assertRaises(RunSpecError):
-                validate_run_spec(dict(SPEC, open_loop=block))
-        validate_run_spec(dict(SPEC, open_loop={"required_for_delivery": False}))
+    def test_split_baseline_is_not_a_confirmed_floor(self):
+        spec = single_tier_spec()
+        base = dict(window(330), baseline_windows=[window(), window(), window(330, 15)])
+        op = point(base, spec)
+        self.assertFalse(op["baseline_all_feasible"])
+        self.assertEqual(evaluate_window_block([window(300)], op)["decision"], "VERIFY")
+
+
+    def test_native_latency_is_the_only_score(self):
+        op = point(window(300))
+        for change in ({"drain_ms": drain_of(300) / 2}, {"latency_ms": drain_of(300) / 2},
+                       {"drain_ms": False}, {"drain_sec": float("nan")}, {"latency_ms": None}):
+            w = dict(window(300), **change)
+            self.assertIsNone(drain_ms_from_measurement(w))
+            self.assertEqual(evaluate_window_block([w], op)["decision"], "INVALID")
+        w = dict(window(), drain_ms=drain_of(330))
+        self.assertEqual(evaluate_window_block([w], op)["decision"], "VERIFY")
+
+    def test_run_spec_required_values_and_long_window(self):
+        cfg = single_tier_spec()
+        del cfg["operating_point"]["requests"]
+        self.assertEqual(operating_point_declaration(validate_run_spec(cfg))["requests"], 10)
+        cfg["operating_point"]["requests"] = 20
+        self.assertEqual(validate_run_spec(cfg)["operating_point"]["requests"], 20)
+        cfg["operating_point"]["requests"] = 1
+        self.assertEqual(validate_run_spec(cfg)["operating_point"]["requests"], 1)
+        cfg["operating_point"]["requests"] = 0
+        with self.assertRaises(RunSpecError):
+            validate_run_spec(cfg)
+
+    def test_declared_cap_including_zero(self):
+        for cap, rate, expected in ((0, 299, "REJECT"), (5, 260, "REJECT"), (25, 260, "RESERVE")):
+            cfg = dict(SPEC, gates={"track_regression_cap_pct": cap})
+            op = point(window(300, 16), validate_run_spec(cfg))
+            self.assertEqual(evaluate_window_block([window(rate, 15)], op)["decision"], expected)
+        self.assertEqual(evaluate_window_block([window(260, 12.12)], op)["decision"], "RESERVE")
+        self.assertEqual(evaluate_window_block([window(225, 12.12)], op)["decision"], "REJECT")
+
+    def test_calibration_updates_the_single_reference(self):
+        op = point(window(265))
+        update_champion(op, window(300), commit="accepted")
+        entry = copy.deepcopy(op["entry_snapshot"])
+        refresh_champion_from_retest(op, window(297))
+        result = evaluate_window_block([window(307)], op)
+        self.assertEqual(result["decision"], "VERIFY")
+        self.assertAlmostEqual(result["gain_pct"], 3.367, places=3)
+        self.assertEqual(op["champion_commit"], "accepted")
+        self.assertEqual(op["entry_snapshot"], entry)
+
+    def test_positive_gains_only_and_strict_repeat_gate(self):
+        op = point(window(300))
+        for rate, verdict in ((225, "REJECT"), (300, "REJECT"), (302, "RESERVE"), (330, "VERIFY")):
+            self.assertEqual(evaluate_window_block([window(rate)], op)["decision"], verdict)
+        op["n_repeats"] = 3
+        for tpot, retry in ((12.1, True), (15, False)):
+            v = evaluate_window_block([window(), window(330, tpot), window()], op)
+            self.assertFalse(v["qualified"] or v["feasible"])
+            self.assertEqual(v["boundary_retry"], retry)
+
+    def test_no_tail_gate(self):
+        w = window()
+        rows = w["client_telemetry"]["request_samples"]
+        rows[0].update(ttft_ms=9000, avg_tpot_ms=19, e2e_ms=9001 + 19*2047)
+        w.update(summarize_request_samples(rows))
+        self.assertGreater(w["p95_tpot_ms"], 12)
+        self.assertTrue(evaluate_window_block([w], point(window(300)))["qualified"])
+
+    def test_fixed_c_report_preserves_split_baseline_and_has_no_external_decision(self):
+        baseline = dict(window(330), baseline_windows=[window(), window(), window(330, 15)])
+        op = build_operating_point(SPEC, serving_width=16, baseline_measurement=baseline)
+        self.assertFalse(op["champion_all_feasible"])
+        report = build_stage_report(spec=SPEC, operating_point=op, board_summary={})
+        self.assertFalse(report["internal_feasible"])
+        update_champion(op, window(300), commit="current")
+        report = build_stage_report(spec=SPEC, operating_point=op, board_summary={"reserve_count": 3})
+        self.assertTrue(report["internal_feasible"])
+        self.assertEqual(report["champion_commit"], "current")
+        self.assertEqual(report["reserve_count"], 3)
+        self.assertEqual(report["drain_ms"], drain_of(300))
+        self.assertFalse(set(report) & {"verdict", "external_check", "verified_loads", "next_stage_run_spec"})
 
 
 class TransactionTests(unittest.TestCase):
@@ -291,6 +380,62 @@ class TransactionTests(unittest.TestCase):
         board.record_attempt(self.req, **{k: v for k, v in out.items() if k != "probe_ms"})
         return board
 
+    def test_reserve_is_not_agent_rejection_or_champion(self):
+        out = self.trial(window(302))
+        self.assertEqual(out["decision"], "RESERVE")
+        self.assertNotIn("client_telemetry", out["eval_telemetry"]["explore_measurement"])
+        board = self.record(out)
+        self.assertEqual(board.current_commit, self.parent)
+        self.assertEqual(board.agent_live["a"]["consecutive_rejects"], 0)
+        self.assertEqual(board.consecutive_gpu_no_gain, 1)
+        self.assertFalse(board.accepted_ledger or board.rejected_ledger)
+        self.assertEqual(board.operating_point_summary()["recent_reserves"][0]["git_ref"],
+                         out["eval_telemetry"]["explore_ref"])
+        self.assertIsNone(board.operating_point["explore_best"])
+
+    def test_retest_refreshes_board_and_internal_report_without_replacing_entry(self):
+        from redrsi_serve.run import _finalize_stage_report
+        from redrsi_serve.orchestration.scheduler import CentralGPUScheduler
+        board = SharedOptimizationBoard(self.engine.run_dir, "model", "test", 16)
+        board.set_run_spec(SPEC)
+        board.set_baseline("base", drain_of(300), 300, {}, {})
+        board.set_operating_point(self.engine.operating_point)
+        board.request_drift_retest("offline")
+        self.engine._run_speed_once = Mock(side_effect=[window(n) for n in (302, 303, 304)])
+        scheduler = CentralGPUScheduler(self.engine, board)
+        self.addCleanup(scheduler._cpu_pool.shutdown)
+        scheduler._maybe_drift_retest()
+        self.assertFalse(board.promotion_blocked)
+        self.assertEqual(board.current_best_ms, drain_of(303))
+        self.assertEqual(board.current_best_tok_s, 303)
+        self.assertEqual(board.operating_point["entry_snapshot"]["drain_ms"], drain_of(300))
+        self.assertIs(self.engine.operating_point, board.operating_point)
+        self.assertFalse(board.accepted_ledger)
+        (board.run_dir / "external_check.json").write_text("malformed stale data", encoding="utf-8")
+        _finalize_stage_report(board, SPEC)
+        report = json.loads((board.run_dir / "stage_report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["drain_ms"], drain_of(303))
+        self.assertTrue(report["internal_feasible"])
+        self.assertFalse(set(report) & {"external_check", "verdict", "next_stage_run_spec"})
+        self.assertFalse((board.run_dir / "next_stage_run_spec.json").exists())
+
+    def test_one_over_limit_repeat_survives_in_exploration_snapshot(self):
+        self.engine.operating_point["n_repeats"] = 3
+        block = [window(335), window(335), window(335, 12.1)]
+        out = self.trial(*block, *block)
+        self.assertEqual(out["decision"], "RESERVE")
+        board = self.record(out)
+        self.assertGreater(board.operating_point["explore_best"]["viol"], 1.0)
+        self.assertEqual(board.current_commit, self.parent)
+
+    def test_confirmed_candidate_replaces_single_reference(self):
+        out = self.trial(window(335), window(330))
+        self.assertEqual(out["decision"], "ADOPT")
+        board = self.record(out)
+        self.assertEqual(board.operating_point["champion_snapshot"]["drain_ms"], drain_of(330))
+        self.assertEqual(board.current_commit, board.operating_point["champion_commit"])
+        self.assertEqual(board.current_best_ms, drain_of(330))
+
     def test_track_regression_rolls_back_without_confirmation(self):
         out = self.trial(window(225))
         self.assertFalse(out["accepted"])
@@ -317,7 +462,7 @@ class TransactionTests(unittest.TestCase):
         self.assertTrue(rec["evidence_valid"] and rec["service_failure"])
         self.assertFalse(rec["feasible"])
         self.assertIsNone(rec["p95_ttft_ms"])
-        self.assertIsNone(rec["tier_goodput"])
+        self.assertIsNone(rec["p95_tpot_ms"])
 
     def test_repeated_confirmation_records_exact_failed_window(self):
         self.engine.operating_point["n_repeats"] = 3
@@ -378,127 +523,45 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(out["decision"], "INVALID")
         self.assertIn("window 2", out["reject_reason"])
 
-    def test_secondary_only_win_keeps_primary_and_restores_source(self):
-        op = self.engine.operating_point = point(window(330, 13.2))
-        op["tier_bests"]["standard"] = {"score": 155, "commit": "previous"}
-        old = copy.deepcopy(op)
-        (self.root / "unrelated").write_text("foreign")
-        self.git("add", "unrelated")
-        out = self.trial(window(315), window(315))
-        self.assertEqual(out["decision"], "TIER_BEST")
-        self.assertFalse(out["accepted"])
-        self.assertEqual(self.git("rev-parse", "HEAD"), self.parent)
-        self.assertEqual(self.git("diff", "--cached", "--name-only"), "unrelated")
-        self.assertEqual((self.root / "layer.py").read_text(), "value = 1\n")
-        self.assertEqual(self.engine.launch_cfg["chunked_prefill_size"], 8192)
-        self.assertEqual(self.engine._send_hook_cmd.call_args.args[0]["action"], "revert")
-        ref = out["eval_telemetry"]["tier_ref"]
-        self.assertEqual(self.git("show", ref + ":layer.py"), "value = 2")
-        self.assertNotIn("unrelated", self.git("ls-tree", "--name-only", ref))
-        launch = json.loads(self.git("show", ref + ":orsi_accepted_launch.json"))
-        self.assertEqual(launch["chunked_prefill_size"], 16384)
-        overrides = json.loads(self.git("show", ref + ":orsi_accepted_stage_overrides.json"))
-        self.assertEqual(overrides["prefill"]["chunked_prefill_size"], 4096)
-        board = self.record(out)
-        self.assertEqual(board.current_commit, self.parent)
-        self.assertFalse(board.accepted_ledger or board.rejected_ledger)
-        self.assertEqual(len(board.tier_win_ledger), 1)
-        self.assertEqual(board.operating_point["champion_snapshot"], old["champion_snapshot"])
-        bests = board.operating_point["tier_bests"]
-        self.assertEqual(bests["elastic"], old["tier_bests"]["elastic"])
-        self.assertEqual(bests["standard"]["score"], 315)
-        self.assertEqual(bests["standard"]["git_ref"], ref)
-        restored = SharedOptimizationBoard(self.engine.run_dir, "model", "test", 16)
-        self.assertTrue(restored.restore_from_existing())
-        self.assertEqual(restored.operating_point["tier_bests"], bests)
-        self.assertEqual(len(restored.tier_win_ledger), 1)
-        on_disk = json.loads((self.engine.run_dir / "operating_point.json").read_text())
-        self.assertEqual(on_disk["tier_bests"], bests)
+    def test_boundary_tier_is_retried_and_promoted(self):
+        spec = single_tier_spec()
+        self.engine.run_spec = copy.deepcopy(spec)
+        self.engine.operating_point = point(window(300, spec=spec), spec)
+        out = self.trial(window(330, 12.15, spec=spec), window(330, spec=spec), window(330, spec=spec))
+        self.assertEqual(out["decision"], "ADOPT")
+        self.assertTrue(out["eval_telemetry"].get("boundary_retry"))
+        self.assertEqual(out["eval_telemetry"]["watermark"]["boundary_retry"], True)
+        self.assertEqual(out["eval_telemetry"]["watermark"]["qualified"], False)
+        self.assertEqual(self.engine._run_speed_once.call_count, 3)
 
-    def test_no_cross_tier_confirmation(self):
-        self.engine.operating_point = point(window(330, 13.2))
-        out = self.trial(window(315), window(360, 13.2))
+    def test_boundary_retry_reserve_archives_exploration_base_only(self):
+        spec = single_tier_spec()
+        self.engine.run_spec = copy.deepcopy(spec)
+        op = self.engine.operating_point = point(window(300, spec=spec), spec)
+        before_champion = copy.deepcopy(op["champion_snapshot"])
+        out = self.trial(window(330, 12.15, spec=spec), window(330, 12.15, spec=spec))
+        self.assertEqual(out["decision"], "RESERVE")
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.parent)
+        board = self.record(out)
+        self.assertEqual(board.operating_point["champion_snapshot"], before_champion)
+        explore = board.operating_point["explore_best"]
+        self.assertEqual(explore["drain_ms"], drain_of(330))
+        self.assertGreater(explore["viol"], 1.0)
+        self.assertEqual(self.git("show", explore["git_ref"] + ":layer.py"), "value = 2")
+        self.assertEqual(len(board.reserve_ledger), 1)
+        self.assertFalse(board.accepted_ledger)
+
+    def test_boundary_never_masks_service_failure(self):
+        self.engine.run_spec = single_tier_spec()
+        self.engine.operating_point = point(window(300), self.engine.run_spec)
+        out = self.trial(window(330, 12.15), failed_window(503))
+        self.assertEqual(out["decision"], "REJECT")
+        self.assertTrue(out["eval_telemetry"]["service_failure"])
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.parent)
+
+    def test_boundary_needs_fresh_confirmation(self):
+        self.engine.run_spec = single_tier_spec()
+        self.engine.operating_point = point(window(300), self.engine.run_spec)
+        out = self.trial(window(330, 12.15), window(), failed_window(503))
         self.assertEqual(out["decision"], "REJECT")
         self.assertEqual(self.git("rev-parse", "HEAD"), self.parent)
-
-    def test_only_confirmed_tiers_are_written(self):
-        self.engine.operating_point = point(window(300, 13.2))
-        board = self.record(self.trial(window(360, 13.2), window(355)))
-        self.assertEqual(board.operating_point["watermark_mode"], "enforce")
-        self.assertEqual(list(board.operating_point["tier_bests"]), ["elastic"])
-        self.assertEqual(board.operating_point["tier_bests"]["elastic"]["score"], 355)
-        self.assertNotEqual(self.git("rev-parse", "HEAD"), self.parent)
-
-    def test_unconfirmed_secondary_score_does_not_block_a_future_win(self):
-        self.engine.operating_point = point(window(300, 13))
-        board = self.record(self.trial(window(360, 13), window(355)))
-        op = board.operating_point
-        self.assertNotIn("standard", op["tier_bests"])
-        self.assertEqual(evaluate_window_block([window(315)], op)["qualified_tiers"], ["standard"])
-
-    def test_archive_failure_rolls_back_and_keeps_primary(self):
-        self.engine.operating_point = point(window(330, 13.2))
-        self.engine._archive_tier_candidate = Mock(side_effect=RuntimeError("archive failed"))
-        self.engine._run_speed_once = Mock(side_effect=[window(315), window(315)])
-        out = self.engine.apply_verify_and_commit_or_revert(self.req, {"layer.py": "value = 2\n"}, 70000)
-        self.assertEqual(out["decision"], "ERROR")
-        self.assertIn("archive failed", out["reject_reason"])
-        self.assertEqual(self.git("rev-parse", "HEAD"), self.parent)
-        self.assertEqual((self.root / "layer.py").read_text(), "value = 1\n")
-        self.assertNotIn("standard", self.engine.operating_point["tier_bests"])
-
-    def set_open(self):
-        e = self.engine
-        e.run_spec["open_loop"] = {"required_for_delivery": True, "initial_qps": 0.2,
-                                   "sample_counts": [5, 15], "max_queue_growth_rps": 0.01}
-        e.operating_point = point(window(300), e.run_spec)
-
-    def test_open_arrivals_keep_their_own_evidence_and_denominator(self):
-        self.set_open()
-        for failure, decision in ((504, "REJECT"), ("transport_error", "INVALID"),
-                                  ("timeout_unattributed", "ISOLATE")):
-            with self.subTest(failure=failure):
-                self.engine._run_open_loop_once = lambda rate, inputs: failed_window(
-                    failure, inputs=inputs, arrival=rate)
-                out = self.trial(window(), window())
-                self.assertEqual(out["decision"], decision)
-                row = out["eval_telemetry"]["trial_record"]
-                self.assertEqual((row["phase"], row["traffic_mode"]), ("open_loop", "open_loop"))
-                self.assertEqual((row["requests"], row["errors"]), (15, 1))
-                self.assertEqual(row["operating_point"]["requests"], 15)
-                self.assertEqual(row["offered_qps"], 0.2)
-                self.assertIsNone(row["p95_ttft_ms"])
-                self.assertEqual(self.git("rev-parse", "HEAD"), self.parent)
-
-    def test_open_backlog_is_measured_reject(self):
-        self.set_open()
-        self.engine._run_open_loop_once = lambda rate, inputs: dict(
-            window(inputs=inputs, arrival=rate), queue_growth_rps=0.2)
-        out = self.trial(window(), window())
-        self.assertEqual((out["trial_status"], out["decision"]), ("MEASURED", "REJECT"))
-        row = out["eval_telemetry"]["trial_record"]
-        self.assertEqual(row["reason_code"], "queue_growth")
-        self.assertEqual(row["queue_growth_rps"], 0.2)
-        self.assertTrue(row["service_failure"])
-    def test_open_loop_missing_config_or_bad_evidence(self):
-        self.set_open()
-        e = self.engine
-        e._run_open_loop_once = lambda rate, inputs: window(inputs=inputs[:-1], arrival=rate)
-        self.assertEqual(self.trial(window(), window())["decision"], "INVALID")
-        e._run_open_loop_once = lambda rate, inputs: dict(window(inputs=inputs, arrival=rate), cached_tokens=1)
-        self.assertEqual(self.trial(window(), window())["decision"], "INVALID")
-        del e.run_spec["open_loop"]["initial_qps"]
-        self.assertEqual(self.trial(window(), window())["decision"], "INVALID")
-        self.assertEqual(self.git("rev-parse", "HEAD"), self.parent)
-
-    def test_open_loop_filters_only_failing_tier(self):
-        self.set_open()
-        e = self.engine
-        e._run_open_loop_once = Mock(side_effect=lambda rate, inputs: window(330, 13, inputs, rate))
-        out = self.trial(window(), window())
-        e._run_open_loop_once.assert_called_once_with(0.2, INPUTS + INPUTS[:5])
-        self.assertEqual(out["decision"], "ADOPT")
-        self.assertEqual(out["eval_telemetry"]["confirmed_tiers"], ["elastic"])
-        bests = self.record(out).operating_point["tier_bests"]
-        self.assertEqual(bests["standard"]["score"], 300)
-        self.assertEqual(bests["elastic"]["score"], 330)

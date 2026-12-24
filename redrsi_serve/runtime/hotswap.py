@@ -751,11 +751,11 @@ class EngineHotSwapMixin:
                         "latency_ms", "qps", "qps_per_card", "serving_width", "requests",
                         "p50_ttft_ms", "avg_itl_ms", "itl_p99_ms", "avg_tpot_ms",
                         "p95_ttft_ms", "p95_tpot_ms", "e2e_p50_ms", "e2e_p95_ms",
-                        "output_tok_s", "total_tok_s", "tier_goodput", "tier_pass_count",
+                        "output_tok_s", "total_tok_s",
                         "error_rate", "errors", "n_repeats", "median_of", "samples_path",
-                        "error_types", "request_rate", "plan_count", "queue_growth_rps", "send_lag_ms",
-                        "stream_metrics_available", "drain_sec", "cached_tokens",
-                        "window_drains_ms", "input_order_digest", "elapsed_s",
+                        "error_types", "send_lag_ms",
+                        "stream_metrics_available", "cached_tokens",
+                        "window_drains_ms", "input_order_digest",
                     )
                 }
 
@@ -820,72 +820,6 @@ class EngineHotSwapMixin:
                     accept_out["decision"] = tel["decision"]
                 return accept_out
 
-            def _open_loop_qualification(names):
-                """Qualify each surviving tier against its own open-arrival SLO."""
-                from redrsi_serve.async_benchmark import _input_digests
-                from redrsi_serve.run_spec import compute_watermark, inspect_window_failures, validate_run_spec
-
-                measured = {}
-                def invalid(reason):
-                    return {"ok": False, "invalid": True, "decision": "INVALID", "reason": reason,
-                            "evidence_valid": False, "service_failure": False, "qualified_tiers": [],
-                            "result": _scalar_measurement_fields(measured) if measured else {}}
-
-                spec = getattr(self, "run_spec", None) or {}
-                ol = op.get("open_loop", spec.get("open_loop"))
-                if "open_loop" in op and spec.get("open_loop") != ol:
-                    return invalid("Open-loop policy differs from the frozen operating point")
-                if ol is None:
-                    return None
-                try:
-                    validate_run_spec(spec)
-                    if ol.get("required_for_delivery") is False:
-                        return None
-                    rate, n_requests = float(ol["initial_qps"]), int(ol["sample_counts"][-1])
-                    golden = self.golden_speed_inputs
-                    if not golden or _input_digests(golden)[0] != op.get("input_order_digest"):
-                        return invalid("Open-loop input source differs from frozen inputs")
-                    inputs = [golden[i % len(golden)] for i in range(n_requests)]
-                    expected = dict(op, requests=n_requests, n_repeats=1,
-                                    input_order_digest=_input_digests(inputs)[0])
-                    measured = self._run_open_loop_once(rate, inputs)
-                    if measured.get("request_rate") != rate or measured.get("plan_count") != n_requests:
-                        return invalid("Open-loop rate or plan count differs from the frozen schedule")
-                    failure = inspect_window_failures([measured], expected)
-                    if failure:
-                        return dict(failure, ok=False, invalid=failure["decision"] == "INVALID",
-                                    n_requests=n_requests, rate=rate, result=_scalar_measurement_fields(measured))
-                except Exception as exc:
-                    return invalid(f"Open-loop configuration or measurement failed: {type(exc).__name__}: {exc}")
-                watermarks = {name: compute_watermark(measured, op["effective_slo"], tier=name)
-                              for name in sorted(names)}
-                passed = [name for name, wm in watermarks.items() if wm["feasible"]]
-                reasons = [] if passed else ["No confirmed tier meets its open-loop watermark"]
-                growth = measured.get("queue_growth_rps")
-                max_growth = ol.get("max_queue_growth_rps")
-                if max_growth is not None:
-                    if not isinstance(growth, (int, float)) or not math.isfinite(growth):
-                        return invalid("Missing queue growth evidence")
-                    if growth > max_growth:
-                        reasons.append(f"queue growth {growth} > {max_growth} rps")
-                min_duration = ol.get("min_duration_s")
-                if min_duration and measured["elapsed_s"] < min_duration:
-                    reasons.append(f"open-loop window {measured['elapsed_s']}s < min_duration_s {min_duration}")
-                return {
-                    "ok": not reasons,
-                    "decision": "REJECT" if reasons else None,
-                    "evidence_valid": True,
-                    "service_failure": max_growth is not None and growth > max_growth,
-                    "reason_code": "queue_growth" if max_growth is not None and growth > max_growth else "",
-                    "reason": "; ".join(reasons),
-                    "rate": float(rate),
-                    "n_requests": n_requests,
-                    "watermark": watermarks.get(op.get("primary_tier") or "capacity"),
-                    "watermarks": watermarks,
-                    "qualified_tiers": passed if not reasons else [],
-                    "result": _scalar_measurement_fields(measured),
-                }
-
             s1, s1_windows = _measure_block()
             tel = _gather_eval_telemetry(s1)
             if s1.get("window_drains_ms"):
@@ -916,21 +850,18 @@ class EngineHotSwapMixin:
                     # Attribute the verdict to the exact failing window, never a successful
                     # repeat's median or the preceding closed-loop confirmation.
                     index = outcome.get("failed_window")
-                    if index and phase != "open_loop":
-                        measurement = (s1_windows if phase == "primary" else s2_windows)[index - 1]
+                    if index:
+                        windows = s1_windows if phase == "primary" else (
+                            retry_windows if phase == "boundary_retry" else s2_windows)
+                        measurement = windows[index - 1]
                     measurement = dict(measurement)
                     if "error_types" in outcome:
                         measurement["error_types"] = outcome["error_types"]
                     if measurement.get("errors") or status in ("INVALID", "ISOLATE"):
                         for key in ("p50_ttft_ms", "p95_ttft_ms", "avg_tpot_ms", "p95_tpot_ms",
-                                    "e2e_p95_ms", "tier_goodput", "tier_pass_count"):
+                                    "e2e_p95_ms"):
                             measurement[key] = None
                     record = _make_trial_record(measurement, status, label, reason, phase=phase)
-                    if phase == "open_loop":
-                        record["traffic_mode"] = "open_loop"
-                        record["offered_qps"] = measurement.get("request_rate")
-                        record["operating_point"]["requests"] = outcome.get("n_requests", measurement.get("plan_count"))
-                        record["n_repeats"] = 1
                     for key in ("evidence_valid", "service_failure", "reason_code", "failed_window", "window_evidence"):
                         if key in outcome:
                             record[key] = outcome[key]
@@ -940,11 +871,26 @@ class EngineHotSwapMixin:
                         if all(type(item[k]) is int for item in windows for k in ("requests", "errors")):
                             record["block_requests"] = sum(item["requests"] for item in windows)
                             record["block_errors"] = sum(item["errors"] for item in windows)
-                    if label in ("REJECT", "INVALID", "ISOLATE"):
-                        record["feasible"] = False
+                    record["feasible"] = bool(outcome.get("feasible"))
+                    if label == "RESERVE" and not sha:
+                        # A reserve is not a champion, but it remains a usable exploration base.
+                        # Archive source + launch snapshots so a later proposal can continue from it.
+                        try:
+                            sha, ref = self._archive_exploration_candidate(
+                                req, sources_map, previous_commit)
+                            tel["explore_ref"] = ref
+                            evidence = _scalar_measurement_fields(measurement)
+                            # Use the actual gate statistics when a single repeat missed the limit.
+                            if not outcome.get("feasible"):
+                                block = s1_windows if phase == "primary" else (
+                                    retry_windows if phase == "boundary_retry" else s2_windows)
+                                for metric in ("p50_ttft_ms", "avg_tpot_ms"):
+                                    evidence[metric] = max(w[metric] for w in block)
+                            tel["explore_measurement"] = evidence
+                        except Exception as exc:
+                            tel["exploration_archive_error"] = f"{type(exc).__name__}: {exc}"
                     tel.update(service_failure=record["service_failure"], evidence_valid=record["evidence_valid"])
-                    record.update(confirmed_tiers=tel.get("confirmed_tiers", []),
-                                  tier_ref=tel.get("tier_ref", ""), git_commit=sha)
+                    record.update(confirmed=False, git_commit=sha)
                     tel["trial_record"] = record
                     _rollback_all(mark_server_dirty=needs_structural_restart)
                     return {
@@ -954,14 +900,25 @@ class EngineHotSwapMixin:
                         "after_ms": measurement.get("latency_ms"),
                         "after_tok_s": measurement.get("output_tok_s"),
                         "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                        "reject_reason": "" if label == "TIER_BEST" else f"{label}: {reason}",
+                        "reject_reason": f"{label}: {reason}",
                         "eval_telemetry": tel,
                     }
 
                 first = evaluate_window_block(s1_windows, op)
                 tel["watermark"] = first
                 tel["primary_windows"] = [_scalar_measurement_fields(w) for w in s1_windows]
-                if not first["qualified_tiers"]:
+                if first.get("boundary_retry"):
+                    # A borderline first observation can earn a fresh screen, never an adoption.
+                    self._eval_phase("boundary_retry")
+                    retry, retry_windows = _measure_block()
+                    retry_result = evaluate_window_block(retry_windows, op)
+                    tel["boundary_retry"] = retry_result
+                    tel["boundary_windows"] = [_scalar_measurement_fields(w) for w in retry_windows]
+                    if not retry_result["qualified"]:
+                        return finish_without_promotion(
+                            retry, retry_result["decision"], retry_result["reason"], "boundary_retry",
+                            outcome=retry_result)
+                elif not first["qualified"]:
                     return finish_without_promotion(s1, first["decision"], first["reason"], "primary", outcome=first)
 
                 self._eval_phase("independent_confirmation")
@@ -969,36 +926,19 @@ class EngineHotSwapMixin:
                 confirm = evaluate_window_block(s2_windows, op)
                 tel["confirmation"] = confirm
                 tel["confirmation_windows"] = [_scalar_measurement_fields(w) for w in s2_windows]
-                winners = set(first["qualified_tiers"]).intersection(confirm["qualified_tiers"])
-                if not winners:
-                    label = confirm["decision"] if confirm["decision"] in ("INVALID", "ERROR", "ISOLATE") else "REJECT"
-                    reason = "No tier reproduced in independent confirmation: " + confirm["reason"]
-                    return finish_without_promotion(s2, label, reason, "confirmation", outcome=confirm)
+                if not confirm["qualified"]:
+                    return finish_without_promotion(
+                        s2, confirm["decision"], "Independent confirmation: " + confirm["reason"],
+                        "confirmation", outcome=confirm)
 
-                open_check = _open_loop_qualification(winners)
-                if open_check is not None:
-                    tel["open_loop_qualification"] = open_check
-                    winners.intersection_update(open_check["qualified_tiers"])
-                    if not winners:
-                        return finish_without_promotion(open_check["result"], open_check["decision"],
-                                                        open_check["reason"], "open_loop", outcome=open_check)
-
-                tel["confirmed_tiers"] = sorted(winners)
                 tel["change_digest"] = req.normalized_fingerprint()
                 tel["champion_measurement"] = _scalar_measurement_fields(s2)
-                if (op.get("primary_tier") or "capacity") not in winners:
-                    # The secondary win must be recoverable without advancing HEAD or the live service.
-                    self._eval_phase("archive_tier_best")
-                    sha, ref = self._archive_tier_candidate(req, sources_map, previous_commit)
-                    tel["tier_ref"] = ref
-                    reason = "Independent tier improvement: " + ", ".join(sorted(winners))
-                    return finish_without_promotion(s2, "TIER_BEST", reason, "confirmation", sha)
 
                 tel.update(trial_status="MEASURED", decision="ADOPT")
                 tel["trial_record"] = _make_trial_record(
                     s2, "MEASURED", "ADOPT", confirm["reason"], phase="confirmation"
                 )
-                tel["trial_record"]["confirmed_tiers"] = tel["confirmed_tiers"]
+                tel["trial_record"].update(confirmed=True, feasible=True)
                 result = _commit_candidate(s2["latency_ms"], s2["output_tok_s"])
                 tel["trial_record"]["git_commit"] = result["git_commit"]
                 return result
@@ -1056,9 +996,9 @@ class EngineHotSwapMixin:
                 "decision": "ERROR",
             }
 
-    def _archive_tier_candidate(self, req, sources, previous_commit):
+    def _archive_exploration_candidate(self, req, sources, previous_commit):
         """Keep a reachable source + launch snapshot using a private index and detached commit."""
-        with tempfile.TemporaryDirectory(prefix="redrsi-tier-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="redrsi-explore-") as tmp:
             env = dict(os.environ, GIT_INDEX_FILE=str(pathlib.Path(tmp) / "index"),
                        GIT_LITERAL_PATHSPECS="1")
 
@@ -1069,7 +1009,7 @@ class EngineHotSwapMixin:
 
             parent = git("rev-parse", "--verify", "HEAD")
             if not previous_commit or not parent.startswith(previous_commit):
-                raise RuntimeError("Accepted HEAD changed during tier qualification")
+                raise RuntimeError("Accepted HEAD changed during exploration qualification")
             git("read-tree", parent)
             if sources:
                 git("add", "--", *sorted(sources))
@@ -1085,8 +1025,9 @@ class EngineHotSwapMixin:
                 blob = git("hash-object", "-w", "--stdin", data=raw)
                 git("update-index", "--add", "--cacheinfo", "100644", blob, filename)
             tree = git("write-tree")
-            sha = git("commit-tree", tree, "-p", parent, "-m", f"Independent tier win {req.req_id}")
-            ref = "refs/orsi/tier-bests/" + sha
+            message = "Exploration baseline " + req.req_id
+            sha = git("commit-tree", tree, "-p", parent, "-m", message)
+            ref = "refs/orsi/explore/" + sha
             git("update-ref", ref, sha)
             return sha, ref
 

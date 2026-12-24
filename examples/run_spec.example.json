@@ -1,11 +1,11 @@
 {
-  "spec_version": "1.1",
-  "objective": "capacity",
+  "spec_version": "1.3",
   "slo": {
-    "p50_ttft_ms": 420,
-    "avg_tpot_ms": 12,
-    "qps_per_card_min": 0.30,
-    "watermark_uplift_pct": 0
+    "watermark": {
+      "p50_ttft_ms": 420,
+      "avg_tpot_ms": 12
+    },
+    "qps_per_card_min": 0.3
   },
   "workload": {
     "isl": 13500,
@@ -23,16 +23,7 @@
     "gain_multiplier": 2.0,
     "drift_floor_pct": 3.0,
     "track_regression_cap_pct": 25.0,
-    "drift_backstop_trials": 100,
-    "watermark_mode": "auto"
-  },
-  "open_loop": {
-    "initial_qps": 3.6,
-    "admission_candidates": [33],
-    "sample_counts": [33, 165, 495],
-    "min_duration_s": 120,
-    "max_queue_growth_rps": 0.01,
-    "required_for_delivery": true
+    "drift_backstop_trials": 100
   },
   "budget": {
     "wall_minutes": 480,

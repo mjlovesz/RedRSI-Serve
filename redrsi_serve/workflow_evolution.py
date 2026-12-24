@@ -376,8 +376,8 @@ class WorkflowAndFleetEvolver:
         if op_ctx:
             context_note = (
                 f" | working point C={op_ctx.get('client_concurrency')} "
-                f"W={op_ctx.get('serving_width')} mode={op_ctx.get('watermark_mode')} "
-                f"viol={op_ctx.get('viol')} g={op_ctx.get('g')}%"
+                f"W={op_ctx.get('serving_width')} viol={op_ctx.get('viol')} "
+                f"g={op_ctx.get('g')}%"
             )
             for role_name in reasons:
                 reasons[role_name] = reasons[role_name] + context_note

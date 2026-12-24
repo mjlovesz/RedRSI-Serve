@@ -970,9 +970,15 @@ class ParallelNestedWorkflowRunner:
             # STEP 6/6: DECIDE & PERSIST SHARED TASK NOTES
             # =================================================================
             # These outcomes carry no negative evidence about the candidate.
-            if getattr(rec, "status", "") in ("INVALID", "ISOLATE") or getattr(rec, "decision", "") == "TIER_BEST":
+            if getattr(rec, "decision", "") == "RESERVE":
+                ref = (rec.eval_telemetry or {}).get("explore_ref") or "no archive"
+                self.last_feedback = f"STEP 6 RESERVE #{rec.seq_id} {ref} {rec.reject_reason}"
+                self.board.update_agent_status(self.agent_id, self.role, "6/6_reserve",
+                                               self.last_feedback[:90], req.target_scope)
+                return
+            if getattr(rec, "status", "") in ("INVALID", "ISOLATE"):
                 label = rec.decision or rec.status
-                detail = rec.reject_reason or f"Saved independent tier result {rec.git_commit}"
+                detail = rec.reject_reason or rec.status
                 self.last_feedback = f"STEP 6 {label} #{rec.seq_id}: {detail}"
                 self.board.update_agent_status(self.agent_id, self.role, "6/6_" + label.lower(),
                                                detail[:90], req.target_scope)

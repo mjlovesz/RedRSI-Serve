@@ -687,6 +687,10 @@ class EngineWorkspaceMixin:
                 base_ms, base_tok_s = _med3("latency_ms"), _med3("output_tok_s")
                 req_samples = (m1.get('client_telemetry') or {}).get('request_samples') or []
                 baseline_stream = {
+                    'baseline_windows': [
+                        {k: w.get(k) for k in ("latency_ms", "p50_ttft_ms", "avg_tpot_ms", "samples_path")}
+                        for w in (m1, m2, m3)
+                    ],
                     'baseline_p50_ttft_ms': _med3('p50_ttft_ms'),
                     'baseline_avg_itl_ms': _med3('avg_itl_ms'),
                     'baseline_avg_tpot_ms': _med3('avg_tpot_ms'),
@@ -700,15 +704,6 @@ class EngineWorkspaceMixin:
                     'baseline_stream_metrics_available': bool(m1.get('stream_metrics_available')),
                     'baseline_input_order_digest': m1.get('input_order_digest') or '',
                 }
-                tier_names = sorted(set().union(*[set((m.get('tier_goodput') or {}).keys()) for m in (m1, m2, m3)]))
-                if tier_names:
-                    tier_med = {}
-                    for tier_name in tier_names:
-                        vals = [float(m['tier_goodput'][tier_name]) for m in (m1, m2, m3)
-                                if isinstance((m.get('tier_goodput') or {}).get(tier_name), (int, float))]
-                        tier_med[tier_name] = round(_stats.median(vals), 4) if vals else None
-                    baseline_stream['baseline_tier_goodput'] = tier_med
-                    baseline_stream['baseline_tier_pass_count'] = dict(m1.get('tier_pass_count') or {})
 
         if collect_profile:
             print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 5/5] Capturing hardware kernel hotspots & stage waterfall...", flush=True)

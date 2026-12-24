@@ -108,7 +108,6 @@ class SharedOptimizationBoard:
         self.isolated_ledger: List[AttemptRecord] = []
         self.invalid_ledger: List[AttemptRecord] = []
         self.invalid_retries: Dict[str, int] = {}
-        self.tier_win_ledger: List[AttemptRecord] = []
         self.reserve_ledger: List[AttemptRecord] = []
         self.reserve_count: int = 0
         self.error_count: int = 0
@@ -170,10 +169,7 @@ class SharedOptimizationBoard:
             self.gpu_lock_live["gpu_busy_total_s"] = float((d.get("gpu_lock") or {}).get("gpu_busy_total_s") or 0.0)
             self.accepted_ledger = [AttemptRecord(**a) for a in (d.get("accepted_ledger") or [])]
             self.rejected_ledger = [AttemptRecord(**r) for r in (d.get("rejected_recent") or [])]
-            self.tier_win_ledger = [AttemptRecord(**a) for a in (d.get("tier_win_ledger") or [])]
-            for win in self.tier_win_ledger:
-                self._seen_fingerprints[win.fingerprint] = f"already won a tier in #{win.seq_id}"
-            all_seqs = [x.seq_id for x in self.accepted_ledger + self.rejected_ledger + self.tier_win_ledger]
+            all_seqs = [x.seq_id for x in self.accepted_ledger + self.rejected_ledger]
             self._seq = max(all_seqs) if all_seqs else 0
             for a in self.accepted_ledger:
                 self._seen_fingerprints[a.fingerprint] = f"already accepted in #{a.seq_id}"
@@ -247,7 +243,15 @@ class SharedOptimizationBoard:
         with self._lock:
             self.operating_point = copy.deepcopy(operating_point) if operating_point else None
             if self.operating_point is not None:
-                self.operating_point.setdefault("created_ts", round(time.time(), 2))
+                if self.operating_point.get("created_ts") is None:
+                    self.operating_point["created_ts"] = round(time.time(), 2)
+                # Keep native speed probes, display and the gate on the same calibrated revision.
+                if (self.operating_point.get("last_drift_retest_ts")
+                        and self.operating_point.get("champion_commit") == self.current_commit):
+                    snapshot = self.operating_point["champion_snapshot"]
+                    self.current_best_ms = round(snapshot["drain_ms"], 2)
+                    if snapshot.get("output_tok_s") is not None:
+                        self.current_best_tok_s = round(snapshot["output_tok_s"], 2)
                 self._write_operating_point_unlocked()
             self._persist_unlocked()
 
@@ -260,12 +264,10 @@ class SharedOptimizationBoard:
         with self._lock:
             self.stage_report = copy.deepcopy(report) if report else None
             if report:
-                try:
-                    (self.run_dir / "stage_report.json").write_text(
-                        json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
-                    )
-                except OSError:
-                    pass
+                path = self.run_dir / "stage_report.json"
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.replace(path)
             self._persist_unlocked()
 
     def request_drift_retest(self, reason: str) -> None:
@@ -302,16 +304,15 @@ class SharedOptimizationBoard:
             self._drift_backstop_counter = 0
 
     def operating_point_summary(self) -> Dict[str, Any]:
-        """The EvidencePack view (mode / viol / drain_target_ms / watermark margin)."""
+        """The EvidencePack view (viol / drain_target_ms / watermark margin)."""
         op = self.operating_point or {}
         champ = op.get("champion_snapshot") or {}
         try:
             from redrsi_serve.run_spec import compute_watermark
-            wm = compute_watermark(champ, op.get("effective_slo") or {}, tier=op.get("primary_tier"))
+            wm = compute_watermark(champ, op.get("effective_slo") or {})
         except Exception:
             wm = {}
         return {
-            "watermark_mode": op.get("watermark_mode"),
             "viol": op.get("champion_viol"),
             "drain_target_ms": op.get("drain_target_ms"),
             "watermark_margin_pct": wm.get("watermark_margin_pct"),
@@ -327,8 +328,14 @@ class SharedOptimizationBoard:
             "baseline_qps_per_card": op.get("baseline_qps_per_card"),
             "qps_per_card_min": (op.get("effective_slo") or {}).get("qps_per_card_min"),
             "champion_snapshot": copy.deepcopy(champ),
+            "champion_all_feasible": op.get("champion_all_feasible"),
             "champion_commit": op.get("champion_commit"),
-            "tier_bests": copy.deepcopy(op.get("tier_bests") or {}),
+            "explore_best": copy.deepcopy(op.get("explore_best")),
+            "recent_reserves": [
+                {"scope": r.target_scope, "reason": r.reject_reason[:160],
+                 "git_ref": (r.eval_telemetry or {}).get("explore_ref")}
+                for r in self.reserve_ledger[-3:]
+            ],
         }
 
     def update_profiler_report(self, profiler_report: Dict[str, Any]) -> None:
@@ -664,29 +671,8 @@ class SharedOptimizationBoard:
                 # Champion follows every confirmed ADOPT (§4.4.7); keep the entry snapshot untouched.
                 if self.operating_point is not None and isinstance(tel_dict.get("champion_measurement"), dict):
                     from redrsi_serve.run_spec import update_champion
-                    update_champion(
-                        self.operating_point, tel_dict["champion_measurement"],
-                        commit=git_commit, change_digest=str(tel_dict.get("change_digest") or fp),
-                        confirmed_tiers=tel_dict.get("confirmed_tiers"),
-                    )
+                    update_champion(self.operating_point, tel_dict["champion_measurement"], commit=git_commit)
                     self._write_operating_point_unlocked()
-            elif resolved_decision == "TIER_BEST":
-                from redrsi_serve.run_spec import update_tier_bests
-                names = tel_dict["confirmed_tiers"]
-                if (not self.operating_point or not git_commit or not names
-                        or self.operating_point.get("primary_tier") in names
-                        or tel_dict.get("tier_ref") != "refs/orsi/tier-bests/" + git_commit):
-                    raise ValueError("Incomplete independent tier result")
-                update_tier_bests(
-                    self.operating_point, tel_dict["champion_measurement"], names,
-                    commit=git_commit, change_digest=fp, git_ref=tel_dict["tier_ref"],
-                )
-                self._write_operating_point_unlocked()
-                self.tier_win_ledger.append(rec)
-                self._seen_fingerprints[fp] = f"already won a tier in #{rec.seq_id}"
-                ag_info["tier_wins"] = int(ag_info.get("tier_wins") or 0) + 1
-                ag_info["consecutive_rejects"] = 0
-                self.consecutive_gpu_no_gain = 0
             elif resolved_status == "ISOLATE":
                 # Hold this fingerprint for diagnosis without penalizing the expert,
                 # spending an INVALID retry, or blocking unrelated work.
@@ -695,9 +681,20 @@ class SharedOptimizationBoard:
             elif reserve:
                 self.reserve_ledger.append(rec)
                 self.reserve_count += 1
+                if not is_transient and apply_mode != "precheck_reject":
+                    ag_info["reserves"] = int(ag_info.get("reserves") or 0) + 1
+                if (self.operating_point is not None and git_commit
+                        and isinstance(tel_dict.get("explore_measurement"), dict)
+                        and tel_dict.get("explore_ref")):
+                    from redrsi_serve.run_spec import update_exploration_best
+                    update_exploration_best(
+                        self.operating_point, tel_dict["explore_measurement"], commit=git_commit,
+                        change_digest=fp, git_ref=tel_dict["explore_ref"],
+                    )
+                    self._write_operating_point_unlocked()
+                # A reserve costs a completed trial but carries no negative agent feedback.
                 if counts_no_gain:
                     self.consecutive_gpu_no_gain += 1
-                    ag_info["consecutive_rejects"] = int(ag_info.get("consecutive_rejects") or 0) + 1
             else:
                 self.rejected_ledger.append(rec)
                 if resolved_status.upper() == "ERROR":
@@ -707,9 +704,9 @@ class SharedOptimizationBoard:
                 if counts_no_gain:
                     self.consecutive_gpu_no_gain += 1
                     ag_info["consecutive_rejects"] = int(ag_info.get("consecutive_rejects") or 0) + 1
-            ag_info["win_rate_pct"] = round(
-                (int(ag_info.get("accepts") or 0) / max(1, int(ag_info.get("gpu_evals") or ag_info.get("submissions") or 0))) * 100.0, 1
-            )
+            scored = int(ag_info.get("gpu_evals") or ag_info.get("submissions") or 0)
+            scored -= int(ag_info.get("reserves") or 0)
+            ag_info["win_rate_pct"] = round(100.0 * int(ag_info.get("accepts") or 0) / max(1, scored), 1)
 
             # Preserve every outcome, including failures beyond the TUI's last-30 window.
             with (self.run_dir / "attempts.jsonl").open("a", encoding="utf-8") as journal:
@@ -1072,7 +1069,6 @@ class SharedOptimizationBoard:
                 "invalid_ledger": [dataclasses.asdict(a) for a in self.invalid_ledger[-30:]],
                 "invalid_retries": dict(self.invalid_retries),
                 "reserve_count": self.reserve_count,
-                "tier_win_ledger": [dataclasses.asdict(a) for a in self.tier_win_ledger],
                 "reserve_ledger": [dataclasses.asdict(a) for a in self.reserve_ledger[-30:]],
                 "error_count": self.error_count,
                 "drift_pct_record": list(self.drift_pct_record),
