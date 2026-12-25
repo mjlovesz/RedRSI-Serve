@@ -16,6 +16,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from redrsi_serve.board import SharedOptimizationBoard
 
+# ott6: Harness-level conversation capture hook — 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+try:
+    from redrsi_serve.analyze_conversation import record_llm_attempt as _record_llm_attempt
+except Exception:  # pragma: no cover - capture hook must never block LLM calls
+    def _record_llm_attempt(**kwargs: Any) -> None:  # ott6: no-op fallback when capture module is unavailable.
+        # 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+        return None
+
 
 # ---------------------------------------------------------------------------
 # Internal LLM Client (Reads `.orsi.env` or `ORSI_LLM_*` / `OPENAI_*` env)
@@ -159,6 +167,9 @@ class OpenAICompatibleLLMClient:
         t0 = time.monotonic()
         total_completion = 0
         last_error = ""
+        # ott6: per-call token used to group retry attempts into one conversation turn.
+        # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+        call_id = f"{time.time_ns()}-{uuid.uuid4().hex[:8]}"
         for retry in range(3):
             req = urllib.request.Request(f"{self.api_base}/chat/completions", data=json.dumps(payload).encode(),
                 headers={"Content-Type":"application/json", "Authorization":f"Bearer {self.api_key}"})
@@ -168,6 +179,14 @@ class OpenAICompatibleLLMClient:
                         body = json.loads(response.read().decode())
             except urllib.error.HTTPError as exc:
                 if exc.code != 400:
+                    # ott6: capture failed non-400 HTTP attempt in the active conversation turn.
+                    _record_llm_attempt(
+                        call_id=call_id, attempt=retry + 1,
+                        messages=json.loads(json.dumps(payload["messages"], ensure_ascii=False)),
+                        error=f"HTTP {exc.code}: {str(exc.read().decode(errors='replace'))[:400]}",
+                        accepted=False, elapsed_s=round(max(.05, time.monotonic()-t0), 3),
+                        system_prompt=system_prompt, user_prompt=user_prompt,
+                    )
                     raise
                 details = exc.read().decode(errors="replace")
                 if "chat_template_kwargs" in payload:
@@ -180,9 +199,20 @@ class OpenAICompatibleLLMClient:
                 else:
                     raise
                 last_error = "Provider rejected an optional formatting/reasoning parameter"
+                # ott6: capture the 400 parameter-downgrade attempt in the conversation turn.
+                _record_llm_attempt(
+                    call_id=call_id, attempt=retry + 1,
+                    messages=json.loads(json.dumps(payload["messages"], ensure_ascii=False)),
+                    error=f"HTTP 400: {details[:400]}", accepted=False,
+                    elapsed_s=round(max(.05, time.monotonic()-t0), 3),
+                    system_prompt=system_prompt, user_prompt=user_prompt,
+                )
                 continue
             choice = body["choices"][0]
-            content = str((choice.get("message") or {}).get("content") or "")
+            msg_obj = choice.get("message") or {}
+            content = str(msg_obj.get("content") or "")
+            # ott6: keep reasoning content when the provider emits it (part of the raw reply).
+            reasoning_content = str(msg_obj.get("reasoning_content") or "")
             usage = body.get("usage") or {}
             completion = int(usage.get("completion_tokens") or 0)
             total_completion += completion
@@ -216,11 +246,31 @@ class OpenAICompatibleLLMClient:
                 if audit_dir:
                     audit_dir.mkdir(parents=True, exist_ok=True)
                     (audit_dir/f"{time.time_ns()}-{uuid.uuid4().hex[:6]}.json").write_text(json.dumps(audit))
+                # ott6: capture accepted attempt (actual messages sent + raw reply) for the round conversation.
+                _record_llm_attempt(
+                    call_id=call_id, attempt=retry + 1,
+                    messages=json.loads(json.dumps(payload["messages"], ensure_ascii=False)),
+                    raw_content=content, reasoning_content=reasoning_content,
+                    finish_reason=str(choice.get("finish_reason") or ""), usage=usage,
+                    error="", accepted=True, elapsed_s=round(elapsed, 2),
+                    tok_s=round(total_completion/elapsed, 1), parsed_reply=obj,
+                    system_prompt=system_prompt, user_prompt=user_prompt,
+                )
                 return obj, round(elapsed,2), round(total_completion/elapsed,1)
             except ValueError as exc:
                 last_error = str(exc)
                 audit.update(accepted_response=False, error=last_error)
                 audit_dir = getattr(self, "audit_dir", None)
+                # ott6: capture rejected attempt (truncated/placeholder reply) before retrying.
+                _record_llm_attempt(
+                    call_id=call_id, attempt=retry + 1,
+                    messages=json.loads(json.dumps(payload["messages"], ensure_ascii=False)),
+                    raw_content=content, reasoning_content=reasoning_content,
+                    finish_reason=str(choice.get("finish_reason") or ""), usage=usage,
+                    error=last_error, accepted=False, elapsed_s=round(elapsed, 2),
+                    tok_s=round(total_completion/elapsed, 1),
+                    system_prompt=system_prompt, user_prompt=user_prompt,
+                )
                 if audit_dir:
                     audit_dir.mkdir(parents=True, exist_ok=True)
                     (audit_dir/f"{time.time_ns()}-{uuid.uuid4().hex[:6]}.json").write_text(json.dumps(audit))
