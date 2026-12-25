@@ -555,6 +555,7 @@ class ParallelNestedWorkflowRunner:
                 "stage_waterfall": snap.get("stage_waterfall"),
                 "hotspots": snap.get("hotspots"),
                 "profile_status": snap.get("profile_status"),
+                "profile_evidence_ready": bool(snap.get("profile_evidence_ready")),
                 "workload_observation":snap.get("workload_observation"),
                 "profiler_verified_python_hotpaths": snap.get("profiler_verified_python_hotpaths"),
                 "workload_vs_launch_diagnostics": wl_diags,
@@ -611,6 +612,24 @@ class ParallelNestedWorkflowRunner:
                 evidence_ref = {"path": "evidence_pack.json", "sha256": "",
                                 "error": f"{type(evidence_exc).__name__}: {evidence_exc}"}
 
+            if self.board.run_spec is not None and snap.get("profile_evidence_ready") is not True:
+                refresher = getattr(self.scheduler, "request_profile_refresh", None)
+                if callable(refresher):
+                    try:
+                        refresher("profile_evidence_not_ready")
+                    except Exception:
+                        pass
+                self.last_feedback = (
+                    "Full-shape profile is not ready for the current champion. "
+                    "Investigation is deferred until the scheduler refreshes it; do not use stale "
+                    "stage_waterfall/hotspots as current evidence."
+                )
+                self.board.update_agent_status(
+                    self.agent_id, self.role, "1/6_profile_wait", self.last_feedback[:90],
+                    "profile_evidence_ready=false",
+                )
+                return
+
             from redrsi_serve.operator_probe import queued_probe_callback
             micro_probe = queued_probe_callback(self.scheduler, self.board, self.agent_id, self.role, snap, stop_ev)
 
@@ -621,6 +640,7 @@ class ParallelNestedWorkflowRunner:
                     "stage_waterfall": snap.get("stage_waterfall"),
                     "hotspots": snap.get("hotspots"),
                     "profile_status":snap.get("profile_status"),
+                    "profile_evidence_ready": bool(snap.get("profile_evidence_ready")),
                     "runtime_context":snap.get("runtime_context"),
                     "workload_observation":snap.get("workload_observation"),
                     "profiler_verified_python_hotpaths": snap.get("profiler_verified_python_hotpaths"),

@@ -85,6 +85,7 @@ class CentralGPUScheduler:
         self.profile_min_interval_sec = 60.0
         self.profile_max_age_sec = 180.0
         self.profile_idle_grace_sec = 2.0
+        self.profile_no_gain_streak = 4
         self._profile_retry_after = 0.0
         self._service_costs = {}
         self._last_dispatch_finished = time.monotonic()
@@ -160,6 +161,33 @@ class CentralGPUScheduler:
         self._pending_profile = {'state': 'pending', 'source_commit': self.board.current_commit,
                                  'since': old.get('since', time.monotonic()),
                                  'coalesced_accepts': old.get('coalesced_accepts', 0)+1}
+
+    def request_profile_refresh(self, reason: str = "manual") -> None:
+        """Ask for a full-shape profile without counting it as a coalesced accept."""
+        if self._pending_profile is not None:
+            return
+        self._pending_profile = {
+            'state': 'pending',
+            'source_commit': self.board.current_commit,
+            'since': time.monotonic(),
+            'coalesced_accepts': 0,
+            'reason': str(reason or "manual"),
+        }
+
+    def _profile_refresh_due(self, rec: AttemptRecord) -> bool:
+        """Schedule periodic full-shape refreshes after consecutive valid no-gain trials."""
+        if getattr(rec, "accepted", False):
+            return False
+        if str(getattr(rec, "status", "") or "") != "MEASURED":
+            return False
+        if str(getattr(rec, "decision", "") or "") not in ("REJECT", "RESERVE"):
+            return False
+        try:
+            count = int(getattr(self.board, "consecutive_gpu_no_gain", 0) or 0)
+            streak = max(1, int(self.profile_no_gain_streak))
+        except (TypeError, ValueError):
+            return False
+        return count > 0 and count % streak == 0
 
     def _maybe_profile(self):
         if getattr(self.engine, "skip_runtime_profiling", False) or getattr(self.team_mgr_ref, "agent_mode", "parallel") == "direct":
@@ -937,6 +965,8 @@ class CentralGPUScheduler:
                         except Exception:
                             pass
                         self._schedule_profile()
+                    elif self._profile_refresh_due(rec):
+                        self.request_profile_refresh("consecutive_no_gain")
 
                     self.board.set_gpu_lock_state(
                         locked=False,

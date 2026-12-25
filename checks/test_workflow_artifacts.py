@@ -8,6 +8,7 @@ import pathlib
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
 
 # Importing the package first avoids the pre-existing team/nested_workflow import
 # cycle when this module is run alone.
@@ -107,3 +108,89 @@ class WorkflowArtifactChecks(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProfileReadinessChecks(unittest.TestCase):
+    def _workflow_env(self, root):
+        eng_dir = root / "engine"
+        run_dir = root / "run"
+        model_dir = root / "model"
+        (eng_dir / "python/sglang/srt/layers").mkdir(parents=True)
+        model_dir.mkdir(parents=True)
+        (model_dir / "config.json").write_text(
+            json.dumps({"model_type": "generic_moe", "hidden_size": 4096, "num_hidden_layers": 2}),
+            encoding="utf-8",
+        )
+        (eng_dir / "python/sglang/srt/layers/layernorm.py").write_text(
+            "class RMSNorm:\n    def forward_native(self, x):\n        return x\n",
+            encoding="utf-8",
+        )
+        board = SharedOptimizationBoard(run_dir, "GenericMoE", "NVIDIA H800", 8)
+        board.set_baseline(
+            commit_sha="base001", latency_ms=12000.0, output_tok_s=700.0,
+            launch_cfg={"chunked_prefill_size": 8192}, roofline_info={}, hotspots=[], probe_ms=0.0,
+        )
+        return eng_dir, run_dir, model_dir, board
+
+    def test_run_spec_waits_for_full_shape_profile_and_requests_refresh(self):
+        repo_root = pathlib.Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            eng_dir, run_dir, model_dir, board = self._workflow_env(root)
+            board.set_run_spec({
+                "spec_version": "1.3",
+                "slo": {"watermark": {"p50_ttft_ms": 5000, "avg_tpot_ms": 12}},
+                "operating_point": {"client_concurrency": 2, "expected_serving_width": 16},
+                "workload": {"isl": 3, "osl": 2048},
+            })
+            engine = _FakeResidentEngine(eng_dir, run_dir, model_dir)
+            scheduler = CentralGPUScheduler(engine, board)
+            try:
+                llm = _ScriptedWorkflowLLM()
+                runner = ParallelNestedWorkflowRunner(
+                    agent_id="agent_kernel_norm", role="kernel_norm", mission="test",
+                    llm=llm, scheduler=scheduler, board=board,
+                    engine_dir=eng_dir, repo_root=repo_root,
+                    task_notes=ThreadSafeTaskNotes(run_dir),
+                )
+                runner.run_one_workflow_round(threading.Event())
+
+                self.assertEqual(llm.calls, [])
+                self.assertIn("full-shape profile", runner.last_feedback.lower())
+                rc = run_dir / "nested_workflows" / "agent_kernel_norm" / "round_001"
+                evidence = json.loads((rc / "evidence_pack.json").read_text(encoding="utf-8"))
+                self.assertIs(evidence["snapshot"]["profile_evidence_ready"], False)
+                self.assertIs(evidence["runtime_overview"]["profile_evidence_ready"], False)
+                self.assertFalse((rc / "plan.json").exists())
+                self.assertIsNotNone(scheduler._pending_profile)
+                self.assertEqual(scheduler._pending_profile["reason"], "profile_evidence_not_ready")
+                self.assertEqual(scheduler._pending_profile["coalesced_accepts"], 0)
+            finally:
+                scheduler.stop(wait=True)
+
+    def test_consecutive_no_gain_requests_profile_refresh_without_inflating_accepts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            eng_dir, run_dir, model_dir, board = self._workflow_env(root)
+            engine = _FakeResidentEngine(eng_dir, run_dir, model_dir)
+            scheduler = CentralGPUScheduler(engine, board)
+            try:
+                rec = SimpleNamespace(accepted=False, status="MEASURED", decision="REJECT")
+                board.consecutive_gpu_no_gain = 4
+                self.assertTrue(scheduler._profile_refresh_due(rec))
+                self.assertFalse(scheduler._profile_refresh_due(SimpleNamespace(
+                    accepted=True, status="MEASURED", decision="ADOPT")))
+                self.assertFalse(scheduler._profile_refresh_due(SimpleNamespace(
+                    accepted=False, status="INVALID", decision="INVALID")))
+                board.consecutive_gpu_no_gain = 5
+                self.assertFalse(scheduler._profile_refresh_due(rec))
+                board.consecutive_gpu_no_gain = 8
+                self.assertTrue(scheduler._profile_refresh_due(rec))
+
+                scheduler.request_profile_refresh("test")
+                self.assertEqual(scheduler._pending_profile["coalesced_accepts"], 0)
+                self.assertEqual(scheduler._pending_profile["reason"], "test")
+                scheduler.request_profile_refresh("again")
+                self.assertEqual(scheduler._pending_profile["reason"], "test")
+            finally:
+                scheduler.stop(wait=True)
