@@ -11,6 +11,7 @@ from unittest.mock import Mock, patch
 
 from redrsi_serve.async_benchmark import _input_digests, summarize_request_samples
 from redrsi_serve.board import PatchRequest, SharedOptimizationBoard
+from redrsi_serve.capacity_frontier import build_capacity_frontier_from_board
 from redrsi_serve.run_spec import (
     RunSpecError, build_operating_point, combine_repeat_measurements,
     compute_watermark, effective_slo_from_spec, evaluate_window_block, instrument_self_check,
@@ -392,6 +393,37 @@ class TransactionTests(unittest.TestCase):
         self.assertEqual(board.operating_point_summary()["recent_reserves"][0]["git_ref"],
                          out["eval_telemetry"]["explore_ref"])
         self.assertIsNone(board.operating_point["explore_best"])
+
+    def test_feasible_reject_is_archived_for_capacity_frontier(self):
+        from redrsi_serve.run import _finalize_stage_report
+
+        out = self.trial(window(280, 9.0))
+        self.assertEqual(out["decision"], "REJECT")
+        ref = out["eval_telemetry"].get("capacity_ref")
+        self.assertTrue(ref)
+        self.assertNotIn("explore_ref", out["eval_telemetry"])
+        self.assertIn(ref, self.git("show-ref"))
+
+        board = self.record(out)
+        board.base_commit = self.parent
+        frontier = build_capacity_frontier_from_board(board)
+        reserves = [c for c in frontier["candidates"] if c.get("slot") == "reserve"]
+        self.assertEqual(len(reserves), 1)
+        self.assertEqual(reserves[0]["decision"], "REJECT")
+        self.assertEqual(reserves[0]["snapshot_ref"], ref)
+        self.assertTrue(reserves[0]["watermark_feasible"])
+
+        _finalize_stage_report(board, SPEC)
+        report = json.loads((board.run_dir / "stage_report.json").read_text(encoding="utf-8"))
+        self.assertEqual(report["capacity_frontier"]["schema_version"], "1.0")
+        self.assertEqual(report["capacity_frontier"]["reserve_slots"], 2)
+        self.assertEqual(report["capacity_frontier"]["noise_gates"]["drain_gain_pct"],
+                         board.operating_point["g"])
+        self.assertEqual(report["capacity_frontier"]["noise_gates"]["watermark_tolerance_pct"],
+                         board.operating_point["eps"])
+        slots = {c["slot"] for c in report["capacity_frontier"]["candidates"]}
+        self.assertIn("entry", slots)
+        self.assertIn("champion", slots)
 
     def test_retest_refreshes_board_and_internal_report_without_replacing_entry(self):
         from redrsi_serve.run import _finalize_stage_report

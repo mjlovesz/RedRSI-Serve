@@ -58,6 +58,14 @@ measured performance, latency margins, counters, drift and stop reason. Read
 A feasible baseline can have zero adoptions. External acceptance and next-stage
 configuration belong to the outer workflow.
 
+`stage_report.json` also exposes `capacity_frontier`: the entry and champion
+references plus up to two measured, quality-passed, watermark-feasible candidates
+that are non-dominated on `drain_ms` and the two watermark ratios using the
+frozen OperatingPoint `g` / `eps` noise tolerance. These are closed-loop
+candidate-selection evidence only (including feasible REJECTs), not a
+Q result. The outer `CapacityPlan.shortlist` freezes them, re-deploys any reserve,
+and requires fresh open-arrival confirmation before a `CapacityReport`.
+
 ## Offline checks
 
 ```bash

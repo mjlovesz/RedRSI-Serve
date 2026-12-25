@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 import concurrent.futures
+import hashlib
 import json
 import pathlib
 import re
@@ -54,6 +55,15 @@ from redrsi_serve.orchestration.workflow_helpers import (
 )
 from redrsi_serve.stagnation_doctor import run_stagnation_doctor as run_deepseek_stagnation_doctor
 
+
+def _write_json_artifact(path: pathlib.Path, payload: Dict[str, Any]) -> str:
+    """Atomically write one round artifact and return the SHA-256 of its body."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(raw + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 class ParallelNestedWorkflowRunner:
@@ -561,6 +571,33 @@ class ParallelNestedWorkflowRunner:
                 runtime_overview["fleet_health_summary"] = snap.get("fleet_health_summary")
                 runtime_overview["available_specialist_roles"] = snap.get("available_specialist_roles")
 
+            # Persist the exact in-memory evidence handed to this round, before any
+            # investigation/model call can mutate live board state.  This is the
+            # EvidencePack for the round; keep the prompt-only views separately.
+            try:
+                evidence_payload = {
+                    "schema_version": "1.0",
+                    "kind": "evidence_pack",
+                    "round": self.round_num,
+                    "agent_id": self.agent_id,
+                    "role": self.role,
+                    "recorded_at": round(time.time(), 3),
+                    "source_commit": snap.get("current_commit"),
+                    "snapshot": snap,
+                    "runtime_overview": runtime_overview,
+                    "scenario_context": scenario_ctx,
+                    "mounted_skills": list(mounted_skills or []),
+                    "kb_hits": kb_hits,
+                    "workflow_config": wf_cfg,
+                    "ast_digest": digest,
+                    "task_notes": self.task_notes.render_markdown(max_items=8),
+                }
+                evidence_sha256 = _write_json_artifact(r_dir / "evidence_pack.json", evidence_payload)
+                evidence_ref: Dict[str, Any] = {"path": "evidence_pack.json", "sha256": evidence_sha256}
+            except Exception as evidence_exc:
+                evidence_ref = {"path": "evidence_pack.json", "sha256": "",
+                                "error": f"{type(evidence_exc).__name__}: {evidence_exc}"}
+
             from redrsi_serve.operator_probe import queued_probe_callback
             micro_probe = queued_probe_callback(self.scheduler, self.board, self.agent_id, self.role, snap, stop_ev)
 
@@ -743,10 +780,9 @@ class ParallelNestedWorkflowRunner:
                     reasoning_effort="medium",
                 )
                 last_llm_tps[0], last_think_s[0] = tps_i, dt_i
-                (r_dir / "analyze_output.json").write_text(
-                    json.dumps({"mode": "turbo_fused", "summary": imp_out.get("summary"), "target_scope": imp_out.get("target_scope")}, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
+                analyze_out = {"mode": "turbo_fused", "summary": imp_out.get("summary"),
+                               "target_scope": imp_out.get("target_scope")}
+                (r_dir / "analyze_output.json").write_text(json.dumps(analyze_out, ensure_ascii=False, indent=2), encoding="utf-8")
                 (r_dir / "implement_output.json").write_text(json.dumps(imp_out, ensure_ascii=False, indent=2), encoding="utf-8")
             else:
                 # Standard Split Step 2B Analyze -> Step 3 Implement
@@ -935,6 +971,42 @@ class ParallelNestedWorkflowRunner:
                 )
 
             assert req is not None
+            execution_path = str(analyze_out.get("execution_path") or (
+                "turbo_fused_analyze_implement" if analyze_out.get("mode") == "turbo_fused"
+                else "split_analyze_implement"
+            )) if isinstance(analyze_out, dict) else "unknown"
+            plan_payload = {
+                "schema_version": "1.0",
+                "kind": "plan",
+                "round": self.round_num,
+                "agent_id": self.agent_id,
+                "role": self.role,
+                "recorded_at": round(time.time(), 3),
+                "source_commit": snap.get("current_commit"),
+                "execution_path": execution_path,
+                "evidence_pack": evidence_ref,
+                "analyze": analyze_out,
+                "implement": imp_out,
+                "patch_request": {
+                    "req_id": req.req_id,
+                    "target_scope": req.target_scope,
+                    "hypothesis": req.hypothesis,
+                    "eval_mode": req.declared_eval_tier,
+                    "launch_updates": dict(req.launch_updates or {}),
+                    "env_updates": dict(req.env_updates or {}),
+                    "prefill_launch_updates": dict(req.prefill_launch_updates or {}),
+                    "decode_launch_updates": dict(req.decode_launch_updates or {}),
+                    "files": [e.file_path for e in req.all_edits()],
+                    "has_cuda_extension": req.cuda_extension is not None,
+                },
+                "repair_count": repair_idx,
+                "workflow_generation": wf_cfg.get("generation"),
+            }
+            try:
+                _write_json_artifact(r_dir / "plan.json", plan_payload)
+            except Exception as plan_exc:
+                self.last_feedback = f"Plan artifact write failed: {type(plan_exc).__name__}: {plan_exc}"
+
             if not self.board.try_claim(self.agent_id, self.role, req.target_scope, req.hypothesis):
                 self.last_feedback = f"Target `{req.target_scope}` is currently claimed in-flight by a parallel workflow; choose an orthogonal target."
                 time.sleep(1.0)

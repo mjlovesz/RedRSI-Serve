@@ -73,12 +73,124 @@ from redrsi_serve.source_control import clone_independent
 from redrsi_serve.workload_observation import observe_sglang_workers
 
 
+PROFILE_MODE_FULL_SHAPE = "full_shape"
+PROFILE_MODE_FAST = "fast"
+PROFILE_MODES = (PROFILE_MODE_FULL_SHAPE, PROFILE_MODE_FAST)
+
+
 class EngineProfilingMixin:
     """Collects per-stage latency waterfalls and device-side kernel hotspot profiles."""
 
 
-    def _measure_stage_waterfall(self, full_batch_ms: float = 0.0) -> Dict[str, Any]:
-        """Measure real single-request TTFT vs Decode TPOT so Agents know exact Prefill vs Decode bottleneck share."""
+    def _resolve_profile_mode(self, profile_mode: Optional[str] = None) -> str:
+        mode = str(profile_mode if profile_mode is not None
+                   else getattr(self, "profile_mode", PROFILE_MODE_FULL_SHAPE)).strip().lower()
+        if mode not in PROFILE_MODES:
+            raise ValueError(f"Unsupported profile_mode: {mode!r}; expected one of {PROFILE_MODES}")
+        return mode
+
+    def _profile_full_inputs(self, limit: int) -> List[List[int]]:
+        """Sample full-shaped inputs from the frozen speed workload (no truncation)."""
+        source = list(getattr(self, "golden_speed_inputs", None) or [])
+        if not source:
+            return []
+        count = max(1, int(limit))
+        if len(source) <= count:
+            return [list(x) for x in source]
+        if count == 1:
+            idx = [0]
+        else:
+            idx = sorted({int(round(i * (len(source) - 1) / (count - 1))) for i in range(count)})
+        return [list(source[i]) for i in idx]
+
+    def _profile_basis_fields(self, mode: str, input_tokens: List[int], output_tokens: int) -> Dict[str, Any]:
+        full_shape = mode == PROFILE_MODE_FULL_SHAPE
+        return {
+            "profile_basis": mode,
+            "profile_requests": len(input_tokens),
+            "profile_input_tokens": [int(x) for x in input_tokens],
+            "profile_output_tokens": int(output_tokens),
+            "profile_workload_scope": (
+                "full-shape diagnostic; uses frozen input/output shape; not a timed benchmark window"
+                if full_shape else
+                "short diagnostic pulse; not full-shape; use only as pretriage, not as bottleneck evidence"
+            ),
+        }
+
+    def _measure_full_shape_waterfall(self, full_batch_ms: float = 0.0) -> Dict[str, Any]:
+        """Full-shape single-request waterfall; the sampling inputs and decode length are not truncated."""
+        out_len = int(getattr(self, "speed_output_len", 0) or 0)
+        sample_inp = list(self.golden_speed_inputs[0]) if getattr(self, "golden_speed_inputs", None) else []
+        ttft_ms = 0.0
+        tpot_ms = 0.0
+        decode_ms = 0.0
+        e2e_ms = 0.0
+        error = ""
+        try:
+            if not sample_inp:
+                raise ValueError("golden_speed_inputs is empty")
+            if out_len < 2:
+                raise ValueError("full-shape TPOT needs speed_output_len >= 2")
+            measured = self._run_speed_subset([sample_inp], concurrency=1, max_tokens_override=out_len)
+            if measured.get("errors") or measured.get("error_rate"):
+                raise RuntimeError(f"full-shape waterfall request had errors={measured.get('errors')}")
+            if measured.get("stream_metrics_available") is not True:
+                raise RuntimeError("full-shape waterfall has no streaming TTFT/TPOT metrics")
+            ttft_ms = round(float(measured["p50_ttft_ms"]), 2)
+            tpot_ms = round(float(measured["avg_tpot_ms"]), 2)
+            e2e_ms = round(float(measured.get("latency_ms") or 0.0), 2)
+            decode_ms = round(max(0.0, tpot_ms * max(0, out_len - 1)), 2)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+
+        out_wf: Dict[str, Any] = {
+            "profile_basis": PROFILE_MODE_FULL_SHAPE,
+            "single_req_input_tokens": len(sample_inp),
+            "single_req_output_tokens": out_len,
+            "single_req_ttft_ms": ttft_ms,
+            "single_req_tpot_ms": tpot_ms,
+            "single_req_decode_ms": decode_ms,
+            "single_req_e2e_ms": e2e_ms,
+        }
+        if error:
+            out_wf["profile_error"] = error
+            return out_wf
+
+        chunk_sz = int(self.launch_cfg.get("chunked_prefill_size") or 8192)
+        num_chunks_est = max(1.0, float(self.total_prefill_tokens) / max(512, chunk_sz))
+        est_prefill_total_ms = round(ttft_ms * (num_chunks_est / max(1.0, len(sample_inp) / max(512, chunk_sz))), 1)
+        est_decode_solo_ms = round(tpot_ms * float(out_len), 1)
+        ref_total = full_batch_ms if full_batch_ms > 0 else max(1.0, est_prefill_total_ms + est_decode_solo_ms)
+        prefill_share = round(min(95.0, max(5.0, (est_prefill_total_ms / max(1.0, est_prefill_total_ms + est_decode_solo_ms)) * 100.0)), 1)
+        out_wf.update({
+            "full_batch_e2e_ms": round(ref_total, 1),
+            "estimated_prefill_share_pct": prefill_share,
+            "estimated_decode_share_pct": round(100.0 - prefill_share, 1),
+            "primary_bottleneck_stage": "prefill" if prefill_share >= 58.0 else ("decode" if prefill_share <= 42.0 else "balanced_prefill_and_decode"),
+        })
+        ag_bd = getattr(self, "latest_agent_session_breakdown", None)
+        if isinstance(ag_bd, dict) and ag_bd.get("agent_ttft_p90_ms"):
+            out_wf["primary_objective"] = "minimize_agent_ttft_p90_ms (sum_{i=1..K-1} turn_E2E_i + final_turn_TTFT_K)"
+            out_wf["agent_session_metrics"] = {
+                "agent_ttft_p90_ms": ag_bd.get("agent_ttft_p90_ms"),
+                "agent_ttft_mean_ms": ag_bd.get("agent_ttft_mean_ms"),
+                "agent_ttft_p50_ms": ag_bd.get("agent_ttft_p50_ms"),
+                "turn_ttft_mean_ms": ag_bd.get("turn_ttft_mean_ms"),
+                "turn_ttft_p90_ms": ag_bd.get("turn_ttft_p90_ms"),
+                "turn_tpot_mean_ms": ag_bd.get("tpot_est_ms"),
+                "turn_tpot_p90_ms": ag_bd.get("turn_tpot_p90_ms"),
+                "turn_itl_p99_ms_prefill_collision": ag_bd.get("turn_itl_p99_ms"),
+            }
+            out_wf["primary_bottleneck_stage"] = "balanced_prefill_and_decode"
+        return out_wf
+
+    def _measure_stage_waterfall(self, full_batch_ms: float = 0.0,
+                                 profile_mode: Optional[str] = None) -> Dict[str, Any]:
+        """Measure single-request TTFT vs decode TPOT for the selected profile mode."""
+        mode = self._resolve_profile_mode(profile_mode)
+        if mode == PROFILE_MODE_FULL_SHAPE:
+            return self._measure_full_shape_waterfall(full_batch_ms=full_batch_ms)
+
         sample_inp = (self.golden_speed_inputs[0] if self.golden_speed_inputs else [100] * 1024)[:4096]
         ttft_ms = 0.0
         tpot_ms = 0.0
@@ -105,6 +217,7 @@ class EngineProfilingMixin:
         ref_total = full_batch_ms if full_batch_ms > 0 else max(1.0, est_prefill_total_ms + est_decode_solo_ms)
         prefill_share = round(min(95.0, max(5.0, (est_prefill_total_ms / max(1.0, est_prefill_total_ms + est_decode_solo_ms)) * 100.0)), 1)
         out_wf: Dict[str, Any] = {
+            "profile_basis": PROFILE_MODE_FAST,
             "single_req_input_tokens": len(sample_inp),
             "single_req_ttft_ms": ttft_ms,
             "single_req_decode_64tok_ms": decode_64_ms,
@@ -160,19 +273,38 @@ class EngineProfilingMixin:
         finally:
             report['profile_cleanup_sec']=round(time.monotonic()-started,3)
 
-    def collect_fast_profile_detailed(self, full_batch_ms: float = 0.0) -> Dict[str, Any]:
-        waterfall = self._measure_stage_waterfall(full_batch_ms=full_batch_ms)
+    def collect_fast_profile_detailed(self, full_batch_ms: float = 0.0,
+                                      profile_mode: Optional[str] = None) -> Dict[str, Any]:
+        """Collect a profile; full_shape is the default and fast is explicit pretriage only."""
+        mode = self._resolve_profile_mode(profile_mode)
+        full_shape = mode == PROFILE_MODE_FULL_SHAPE
+        profile_concurrency = max(1, min(
+            int(getattr(self, "speed_concurrency", 1) or 1),
+            len(getattr(self, "golden_speed_inputs", None) or []) or 1,
+        ))
+        try:
+            source_commit = str(self.current_git_head() or "")
+        except Exception:
+            source_commit = ""
+        waterfall = self._measure_stage_waterfall(full_batch_ms=full_batch_ms, profile_mode=mode)
         workload_observation=getattr(self,'latest_full_workload_observation',None)
         if self.engine_kind=='vllm' and self._vllm_control_enabled:
             started=time.time();trace_root=self.run_dir/'vllm_profiles'
             profile_prefix=f'orsi_{time.time_ns()}'
+            trace_inputs = (self._profile_full_inputs(profile_concurrency)
+                            if full_shape else self.golden_probe_inputs[:4])
+            trace_payloads = trace_inputs if full_shape else [ids[:512] for ids in trace_inputs]
+            trace_output_len = int(self.speed_output_len) if full_shape else 8
             report={'hotspots':[],'live_python_hotpaths':[],'stage_waterfall':waterfall,
-                    'full_workload_observation':workload_observation}
+                    'full_workload_observation':workload_observation,
+                    'source_commit':source_commit,
+                    **self._profile_basis_fields(mode, [len(x) for x in trace_payloads], trace_output_len)}
             try:
                 self._vllm_control('profile_start',profile_prefix=profile_prefix)
-                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-                    list(pool.map(lambda ids:self._infer_one(input_ids=ids[:512],max_new_tokens=8,timeout=90),
-                                  self.golden_probe_inputs[:4]))
+                with concurrent.futures.ThreadPoolExecutor(
+                        max_workers=profile_concurrency if full_shape else 4) as pool:
+                    list(pool.map(lambda ids:self._infer_one(input_ids=ids,max_new_tokens=trace_output_len,timeout=90),
+                                  trace_payloads))
             except Exception as exc:
                 report['profile_error']=f'{type(exc).__name__}: {exc}'
             finally:
@@ -194,7 +326,10 @@ class EngineProfilingMixin:
             (self.run_dir/f'profile_report_{int(started)}.json').write_text(json.dumps(report,indent=2))
             return report
         if self.engine_kind != "sglang":
-            return {"hotspots": [], "live_python_hotpaths": [], "stage_waterfall": waterfall}
+            return {"hotspots": [], "live_python_hotpaths": [], "stage_waterfall": waterfall,
+                    "source_commit": source_commit,
+                    **self._profile_basis_fields(mode, [int(waterfall.get("single_req_input_tokens") or 0)],
+                                                  int(waterfall.get("single_req_output_tokens") or 65))}
 
         trace_dir = self.run_dir / f"prof_{int(time.time())}"
         dec_sub = trace_dir / "decode_node"
@@ -221,10 +356,15 @@ class EngineProfilingMixin:
 
         hotspots: List[Dict[str, Any]] = []
         live_py_list: List[Dict[str, Any]] = []
+        trace_inputs = (self._profile_full_inputs(profile_concurrency)
+                        if full_shape else self.golden_probe_inputs[:8])
+        trace_payloads = trace_inputs if full_shape else [ids[:1024] for ids in trace_inputs]
+        trace_output_len = int(self.speed_output_len) if full_shape else 16
         report={'hotspots':hotspots,'live_python_hotpaths':live_py_list,'stage_waterfall':waterfall,
                 'trace_dir':str(trace_dir),'python_stack_capture_requested':getattr(self,'profile_python_stacks',False),
                 'full_workload_observation':workload_observation,
-                'profile_workload_scope':'short diagnostic pulse; use full_workload_observation separately for actual benchmark worker load'}
+                'source_commit':source_commit,
+                **self._profile_basis_fields(mode, [len(x) for x in trace_payloads], trace_output_len)}
         acts = ["CPU", "GPU", "NPU"] if self.accelerator_profile.get("vendor") == "ascend" else ["CPU", "GPU"]
         valid_cats = ("kernel", "gpu_memcpy", "gpu_memset", "ascend hardware", "npu", "op")
 
@@ -249,8 +389,10 @@ class EngineProfilingMixin:
             else:
                 _resolve_engine_hook('_http_json', _http_json)(self.port, "/start_profile", prof_req_a, timeout=20.0, admin=True)
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-                list(pool.map(lambda ids: self._infer_one(input_ids=ids[:1024], max_new_tokens=16, timeout=60.0), self.golden_probe_inputs[:8]))
+            with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=profile_concurrency if full_shape else 8) as pool:
+                list(pool.map(lambda ids: self._infer_one(input_ids=ids, max_new_tokens=trace_output_len, timeout=60.0),
+                              trace_payloads))
 
             if self.decode_host:
                 with contextlib.suppress(Exception):
@@ -314,7 +456,10 @@ class EngineProfilingMixin:
                     _resolve_engine_hook('_http_json', _http_json)(self.prefill_port, "/start_profile", prof_req_b, timeout=20.0, admin=True, host="127.0.0.1")
                 else:
                     _resolve_engine_hook('_http_json', _http_json)(self.port, "/start_profile", prof_req_b, timeout=20.0, admin=True)
-                self._infer_one(input_ids=self.golden_probe_inputs[0][:256], max_new_tokens=2, timeout=30.0)
+                stack_input = self.golden_speed_inputs[0] if full_shape else self.golden_probe_inputs[0][:256]
+                self._infer_one(input_ids=stack_input,
+                                max_new_tokens=int(self.speed_output_len) if full_shape else 2,
+                                timeout=30.0)
                 if self.decode_host:
                     _resolve_engine_hook('_http_json', _http_json)(self.prefill_port, "/stop_profile", {}, timeout=45.0, admin=True, host="127.0.0.1")
                 else:

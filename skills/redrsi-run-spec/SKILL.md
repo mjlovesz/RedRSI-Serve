@@ -140,9 +140,13 @@ RunSpec 自己决定。按 `AGENTS.md` 中的常规监控流程查看实际运�
 固定 C 的 Q 探索和验收**不是**内层启动前的步骤，也不在确认和启动之间。要等内层产出
 `stage_report.json` 和可复现候选之后，在外部测试工程里做：
 
-1. 外部测试工程拿到候选版本、StageReport、CapacityPlan 和同一水位线。默认使用 AIPerf
-   （或合同指定的工具）做开放到达测量。本仓库的 `redrsi_serve.outer_capacity` 只审核
-   已经测好的窗口摘要并生成 `CapacityReport`，并不发压，也不负责自动搜索 C。
+1. 外部测试工程拿到候选版本、StageReport、CapacityPlan 和同一水位线。`StageReport`
+   的 `capacity_frontier` 给出入口、冠军和最多两个非支配的闭环可行候选（支配判定复用
+   OperatingPoint 的 `g` / `eps` 作噪声容差）；它们是候选筛选证据，不是 Q 结果。按
+   `CapacityPlan.shortlist` 选定并冻结后，逐个重新部署；
+   储备候选先做同点三窗复核。默认使用 AIPerf（或合同指定的工具）做开放到达测量。
+   本仓库的 `redrsi_serve.outer_capacity` 只审核已经测好的窗口摘要并生成
+   `CapacityReport`，并不发压，也不负责自动搜索 C。
 2. 对固定 C、固定版本的候选做 Q 搜索：按 CapacityPlan 的阶段样本数、稳定窗口判据、两个
    独立窗口和留出复核进行检查。`next_capacity_probe(plan, observations)` 给出的是下一个
    Q，不是 C；每个 Q 的结论由 `confirm_capacity_point` / `build_capacity_report` 汇总。

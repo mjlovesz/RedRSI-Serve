@@ -88,6 +88,7 @@ class ResidentSGLangEngine(
         agent_session_spec: str = "",
         disable_hot_runtime: bool = False,
         skip_runtime_profiling: bool = False,
+        profile_mode: str = "full_shape",
     ) -> None:
         self.run_dir = run_dir.resolve()
         self.model_path = model_path.resolve()
@@ -212,6 +213,7 @@ class ResidentSGLangEngine(
         self.baseline_startup_sec: float = 0.0
         self.disable_hot_runtime: bool = bool(disable_hot_runtime)
         self.skip_runtime_profiling: bool = bool(skip_runtime_profiling)
+        self.profile_mode: str = str(profile_mode or "full_shape").strip().lower()
         self.weight_resident_only: bool = False if self.disable_hot_runtime else bool(weight_resident_only)
 
         self.golden_acc_inputs: List[Tuple[List[int], int]] = []

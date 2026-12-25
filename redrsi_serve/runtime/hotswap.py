@@ -872,21 +872,26 @@ class EngineHotSwapMixin:
                             record["block_requests"] = sum(item["requests"] for item in windows)
                             record["block_errors"] = sum(item["errors"] for item in windows)
                     record["feasible"] = bool(outcome.get("feasible"))
-                    if label == "RESERVE" and not sha:
-                        # A reserve is not a champion, but it remains a usable exploration base.
-                        # Archive source + launch snapshots so a later proposal can continue from it.
+                    feasible_capacity_candidate = status == "MEASURED" and outcome.get("feasible") is True
+                    if (label == "RESERVE" or feasible_capacity_candidate) and not sha:
+                        # A reserve remains an exploration base; a feasible REJECT is also a
+                        # capacity candidate for the outer workflow. In both cases retain a
+                        # detached source + launch snapshot, without changing the decision.
                         try:
                             sha, ref = self._archive_exploration_candidate(
                                 req, sources_map, previous_commit)
-                            tel["explore_ref"] = ref
-                            evidence = _scalar_measurement_fields(measurement)
-                            # Use the actual gate statistics when a single repeat missed the limit.
-                            if not outcome.get("feasible"):
-                                block = s1_windows if phase == "primary" else (
-                                    retry_windows if phase == "boundary_retry" else s2_windows)
-                                for metric in ("p50_ttft_ms", "avg_tpot_ms"):
-                                    evidence[metric] = max(w[metric] for w in block)
-                            tel["explore_measurement"] = evidence
+                            if label == "RESERVE":
+                                tel["explore_ref"] = ref
+                                evidence = _scalar_measurement_fields(measurement)
+                                # Use the actual gate statistics when a single repeat missed the limit.
+                                if not outcome.get("feasible"):
+                                    block = s1_windows if phase == "primary" else (
+                                        retry_windows if phase == "boundary_retry" else s2_windows)
+                                    for metric in ("p50_ttft_ms", "avg_tpot_ms"):
+                                        evidence[metric] = max(w[metric] for w in block)
+                                tel["explore_measurement"] = evidence
+                            if feasible_capacity_candidate:
+                                tel["capacity_ref"] = ref
                         except Exception as exc:
                             tel["exploration_archive_error"] = f"{type(exc).__name__}: {exc}"
                     tel.update(service_failure=record["service_failure"], evidence_valid=record["evidence_valid"])

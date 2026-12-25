@@ -152,11 +152,14 @@ def _finalize_stage_report(board: SharedOptimizationBoard, run_spec: Dict[str, A
         "reserve_count": board.reserve_count,
         "promotion_blocked": board.promotion_blocked,
     }
+    from redrsi_serve.capacity_frontier import build_capacity_frontier_from_board
+    frontier = build_capacity_frontier_from_board(board, reserve_slots=2)
     report = build_stage_report(
         spec=run_spec,
         operating_point=board.operating_point,
         board_summary=summary,
         drift_pct_record=list(board.drift_pct_record),
+        capacity_frontier=frontier,
     )
     board.set_stage_report(report)
 
@@ -225,6 +228,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
         agent_session_spec=str(getattr(args, "agent_session_spec", "") or ""),
         disable_hot_runtime=cold_only,
         skip_runtime_profiling=is_bare_direct,
+        profile_mode=str(getattr(args, "profile_mode", "full_shape") or "full_shape"),
     )
     if args.engine_env_json:
         engine.env_overrides = {
@@ -865,6 +869,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--bootstrap-evidence", default="", help="Continue matching failed startup investigation from a prior bootstrap attempt directory")
     p_start.add_argument("--resident-prefill-capacity", type=int, default=0, help="Experimental native startup capacity envelope; restore active prefill budget before measurement")
     p_start.add_argument("--profile-python-stacks", action="store_true", help="Opt-in SGLang CPU stack attribution; hardware profiling remains enabled by default")
+    p_start.add_argument("--profile-mode", choices=["full_shape", "fast"], default="full_shape",
+                         help="Runtime diagnostic profile shape; full_shape (default) uses frozen ISL/OSL; fast is opt-in pretriage only")
     p_start.add_argument("--agent-mode", choices=["parallel", "serial", "direct"], default="parallel", help="Parallel workflow, serial workflow, or same-LLM free direct-goal control; identical evaluator")
     p_start.add_argument("--min-agents", type=int, default=3, help="Minimum parallel specialist floor for dynamic fleet autoscaling")
     p_start.add_argument("--max-agents", type=int, default=8, help="Maximum parallel specialist cap for dynamic fleet autoscaling")

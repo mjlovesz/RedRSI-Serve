@@ -934,7 +934,15 @@ class SharedOptimizationBoard:
                 "hotspots": list(self.hotspots[:16]),
                 "workload_observation":self.profiler_report.get("full_workload_observation"),
                 "profile_status":{key:self.profiler_report.get(key) for key in
-                    ('capture_status','profile_error','profile_cleanup','profile_cleanup_error','scope','source_commit') if key in self.profiler_report},
+                    ('capture_status','profile_error','profile_cleanup','profile_cleanup_error','scope','source_commit',
+                     'profile_basis','profile_requests','profile_input_tokens','profile_output_tokens','profile_workload_scope')
+                    if key in self.profiler_report},
+                "profile_evidence_ready": bool(
+                    (self.profiler_report or {}).get("profile_basis") == "full_shape"
+                    and not (self.profiler_report or {}).get("profile_error")
+                    and (self.profiler_report or {}).get("source_commit")
+                    and str((self.profiler_report or {}).get("source_commit")) == self.current_commit
+                ),
                 "profiler_verified_python_hotpaths": role_py_hot,
                 "in_flight_claims": [dataclasses.asdict(c) for c in self.in_flight_claims.values()],
                 "accepted_optimizations": [dataclasses.asdict(a) for a in self.accepted_ledger[-15:]],

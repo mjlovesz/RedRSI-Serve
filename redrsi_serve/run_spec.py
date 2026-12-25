@@ -995,6 +995,7 @@ def build_stage_report(
     operating_point: Dict[str, Any],
     board_summary: Dict[str, Any],
     drift_pct_record: Optional[List[Dict[str, Any]]] = None,
+    capacity_frontier: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Report a fixed-C run. Only the outer workflow can validate a rate or change C."""
     champ = operating_point["champion_snapshot"]
@@ -1039,4 +1040,6 @@ def build_stage_report(
         "rollback_ref": str(board_summary.get("rollback_ref") or ""),
         "drift_pct_record": list(drift_pct_record if drift_pct_record is not None else board_summary.get("drift_pct_record") or []),
     }
+    if capacity_frontier is not None:
+        report["capacity_frontier"] = capacity_frontier
     return report
