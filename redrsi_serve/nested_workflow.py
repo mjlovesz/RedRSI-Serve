@@ -12,11 +12,18 @@ import concurrent.futures
 import json
 import pathlib
 import re
+import sys
 import threading
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+# ott6: Harness-level per-round conversation capture (留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。)
+from redrsi_serve.analyze_conversation import (
+    finish_round_conversation,
+    set_phase,
+    start_round_conversation,
+)
 from redrsi_serve.ast_digest import build_target_digest
 from redrsi_serve.board import (
     FROZEN_CORE_PATTERNS,
@@ -380,6 +387,10 @@ class ParallelNestedWorkflowRunner:
         self.round_num += 1
         r_dir = self.board.run_dir / "nested_workflows" / self.agent_id / f"round_{self.round_num:03d}"
         r_dir.mkdir(parents=True, exist_ok=True)
+        # ott6: Bind this round's conversation recorder to the agent thread; every LLM call in
+        # this round is auto-captured at the shared LLM client choke point.
+        # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+        conv_recorder, conv_tokens = start_round_conversation(r_dir, self.agent_id, self.role, self.round_num)
         claimed_scope: Optional[str] = None
 
         try:
@@ -454,6 +465,8 @@ class ParallelNestedWorkflowRunner:
                         for r in (board_full.get("rejected_recent") or [])[-6:]
                     ],
                 }
+                # ott6: tag stagnation-doctor LLM calls with their phase (留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。)
+                set_phase("stagnation_doctor")
                 doc_plan, _ = run_deepseek_stagnation_doctor(
                     agent=_DeepSeekDoctorAdapter(self.llm),
                     round_num=self.round_num,
@@ -636,6 +649,8 @@ class ParallelNestedWorkflowRunner:
                 hard_steps=int(wf_cfg["inv_hard_steps"]),
                 hard_sec=float(wf_cfg["inv_hard_sec"]),
             )
+            # ott6: tag all ReAct investigation step LLM calls with their phase (留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。)
+            set_phase("investigate")
             inv_report = investigator.investigate(
                 round_num=self.round_num,
                 toolbox=toolbox,
@@ -734,6 +749,8 @@ class ParallelNestedWorkflowRunner:
                     '{"summary": "...", "mechanism": "...", "target_scope": "...", "eval_mode": "hot_fast", "launch_overrides": {}, "env_overrides": {}, '
                     '"prefill_launch_updates": {}, "decode_launch_updates": {}, "search_replace_blocks": [], "test_content": ""}'
                 )
+                # ott6: tag fused Analyze+Implement LLM call with its phase (留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。)
+                set_phase("fused_analyze_implement")
                 imp_out, dt_i, tps_i = self._call_llm(
                     imp_sys,
                     fused_user,
@@ -777,6 +794,8 @@ class ParallelNestedWorkflowRunner:
                     '"inspect_targets": [{"file": "path/in/your/acl.py", "symbol": "ClassOrFunc"}], '
                     '"fleet_actions": []}'
                 )
+                # ott6: tag Analyze LLM call with its phase (留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。)
+                set_phase("analyze")
                 analyze_out, dt_a, tps_a = self._call_llm(
                     analyze_sys, analyze_user, temperature=0.25, timeout=210.0, max_tokens=3584, reasoning_effort="medium"
                 )
@@ -843,6 +862,8 @@ class ParallelNestedWorkflowRunner:
                     '{"summary": "...", "mechanism": "...", "target_scope": "...", "eval_mode": "hot_fast", "launch_overrides": {}, "env_overrides": {}, '
                     '"prefill_launch_updates": {}, "decode_launch_updates": {}, "search_replace_blocks": [], "test_content": ""}'
                 )
+                # ott6: tag Implement LLM call with its phase (留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。)
+                set_phase("implement")
                 imp_out, dt_i, tps_i = self._call_llm(
                     imp_sys, imp_user, temperature=float(wf_cfg["impl_temperature"]), timeout=240.0, max_tokens=8192, reasoning_effort="medium"
                 )
@@ -927,6 +948,8 @@ class ParallelNestedWorkflowRunner:
                     '{"summary": "...", "mechanism": "...", "target_scope": "...", "eval_mode": "hot_fast", "launch_overrides": {}, "env_overrides": {}, '
                     '"prefill_launch_updates": {}, "decode_launch_updates": {}, "search_replace_blocks": [], "test_content": ""}'
                 )
+                # ott6: tag CPU self-repair LLM call with its phase (留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。)
+                set_phase("implement_repair")
                 imp_out, dt_i, tps_i = self._call_llm(
                     imp_sys, repair_prompt, temperature=0.2, timeout=210.0, max_tokens=4096, reasoning_effort="medium"
                 )
@@ -1049,5 +1072,16 @@ class ParallelNestedWorkflowRunner:
                     req.target_scope,
                 )
         finally:
+            # ott6: Finalize this round's conversation snapshot and release the contextvars.
+            # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+            try:
+                _conv_exc = sys.exc_info()[1] is not None
+            except Exception:
+                _conv_exc = False
+            finish_round_conversation(
+                conv_recorder,
+                conv_tokens,
+                "error" if _conv_exc else ("aborted" if stop_ev.is_set() else "completed"),
+            )
             if claimed_scope:
                 self.board.release_claim(self.agent_id, claimed_scope)

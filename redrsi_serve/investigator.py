@@ -34,6 +34,14 @@ import subprocess
 import time
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
 
+# ott6: Harness-level conversation capture hook (留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。)
+try:
+    from redrsi_serve.analyze_conversation import current_recorder as _current_conv_recorder
+except Exception:  # pragma: no cover
+    def _current_conv_recorder() -> Any:  # ott6: no-op fallback when capture module is unavailable.
+        # 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+        return None
+
 
 SOFT_BUDGET_STEPS = 5
 SOFT_BUDGET_SEC = 45.0
@@ -466,6 +474,22 @@ class NativeReActInvestigator:
                 new_info_since_ext += 1
             else:
                 zero_info_streak += 1
+
+            # ott6: attach the full tool output to the active round's conversation turn.
+            # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+            try:
+                _conv = _current_conv_recorder()
+                if _conv is not None:
+                    _conv.record_tool(
+                        step=step_idx,
+                        tool=tool_name,
+                        args=tool_args,
+                        ok=bool(tool_out.get("ok")),
+                        novel_info=is_novel,
+                        output=tool_out,
+                    )
+            except Exception:
+                pass
 
             steps_trace.append(
                 {

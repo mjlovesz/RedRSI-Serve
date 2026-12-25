@@ -19,12 +19,20 @@ import http.server
 import json
 import os
 import pathlib
+import shlex
 import socketserver
 import subprocess
 import threading
 import time
 import urllib.parse
 from typing import Any, Dict, List, Optional
+
+# ott6: Read-only helpers for per-round analyze conversation viewer (留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。)
+try:
+    from redrsi_serve.analyze_conversation import load_conversation, summarize_conversations
+except Exception:  # pragma: no cover
+    load_conversation = None  # type: ignore[assignment]
+    summarize_conversations = None  # type: ignore[assignment]
 
 
 REPORT_BENCHMARKS: List[Dict[str, Any]] = [
@@ -131,6 +139,72 @@ except Exception:
     pass
 
 print(json.dumps(out, ensure_ascii=False))
+'"""
+
+
+# ott6: Remote on-demand conversation index probe (returns the same shape as summarize_conversations()).
+REMOTE_CONVERSATIONS_SNIPPET = r"""python3 -c '
+import json, os, sys
+
+rdir = sys.argv[1]
+items = []
+base = os.path.join(rdir, "nested_workflows")
+if os.path.isdir(base):
+    for ad in sorted(os.listdir(base)):
+        adp = os.path.join(base, ad)
+        if not os.path.isdir(adp):
+            continue
+        for rd in sorted(os.listdir(adp)):
+            if not rd.startswith("round_"):
+                continue
+            fp = os.path.join(adp, rd, "analyze_conversation.json")
+            if not os.path.isfile(fp):
+                continue
+            try:
+                data = json.load(open(fp, encoding="utf-8"))
+            except Exception:
+                continue
+            turns = data.get("turns") or []
+            phases = []
+            tsums = []
+            for t in turns:
+                ph = str(t.get("phase") or "unknown")
+                if ph not in phases:
+                    phases.append(ph)
+                parsed = t.get("parsed_reply") if isinstance(t.get("parsed_reply"), dict) else {}
+                sm = ""
+                for k in ("summary", "hypothesis", "diagnosis", "reason", "tool", "action"):
+                    if str(parsed.get(k) or "").strip():
+                        sm = str(parsed.get(k)).strip()
+                        break
+                if not sm:
+                    sm = str(t.get("raw_response") or t.get("error") or "").strip()
+                tsums.append({"turn": t.get("turn"), "phase": ph, "ts": t.get("ts"),
+                              "elapsed_s": t.get("elapsed_s"), "tok_s": t.get("tok_s"),
+                              "has_tool": bool(t.get("tool")), "summary": sm[:240]})
+            items.append({"agent_id": str(data.get("agent_id") or ad), "role": str(data.get("role") or ""),
+                          "round": int(data.get("round") or 0), "status": str(data.get("status") or ""),
+                          "started_ts": data.get("started_ts"), "updated_ts": data.get("updated_ts") or os.path.getmtime(fp),
+                          "turn_count": len(turns), "phases": phases, "turns": tsums})
+items.sort(key=lambda x: float(x.get("updated_ts") or 0.0), reverse=True)
+print(json.dumps({"items": items}, ensure_ascii=False))
+'"""
+
+# ott6: Remote on-demand full conversation reader (path must stay under run_dir/nested_workflows).
+REMOTE_CONVERSATION_READ_SNIPPET = r"""python3 -c '
+import json, os, sys
+
+rdir = os.path.realpath(sys.argv[1])
+rel = sys.argv[2]
+fp = os.path.realpath(os.path.join(rdir, rel))
+base = os.path.realpath(os.path.join(rdir, "nested_workflows"))
+if not (fp == base or fp.startswith(base + os.sep)) or not os.path.isfile(fp):
+    print(json.dumps({"error": "conversation not found"}))
+else:
+    try:
+        print(open(fp, encoding="utf-8").read())
+    except Exception as e:
+        print(json.dumps({"error": str(e)}))
 '"""
 
 
@@ -375,6 +449,8 @@ class ObservatoryStateCollector:
         self.poll_interval = poll_interval
         self._lock = threading.Lock()
         self._clusters: Dict[str, Dict[str, Any]] = {}
+        # ott6: internal cluster source map for on-demand conversation endpoints (not exposed in /api/status).
+        self._cluster_sources: Dict[str, Dict[str, Any]] = {}
         self._last_poll_ts: float = 0.0
         self._poll_count: int = 0
         self._stop = threading.Event()
@@ -436,16 +512,25 @@ class ObservatoryStateCollector:
                     norm = _normalize_cluster_payload(meta, {"run_dir": str(p), "board": b, "log_tail": log_tail})
                     with self._lock:
                         self._clusters[p.name] = norm
+                        # ott6: remember local run_dir so conversation endpoints can read on demand.
+                        self._cluster_sources[p.name] = {"kind": "local", "run_dir": str(p)}
                 except Exception:
                     pass
 
         if self.remote_clusters:
+            remote_meta = {str(m.get("id")): m for m in self.remote_clusters if m.get("id")}
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(self.remote_clusters))) as pool:
                 for fut in concurrent.futures.as_completed([pool.submit(self._probe_one_remote, m) for m in self.remote_clusters]):
                     res = fut.result()
                     if res is not None:
                         with self._lock:
                             self._clusters[res["id"]] = res
+                            # ott6: remember SSH metadata for on-demand conversation reads.
+                            self._cluster_sources[res["id"]] = {
+                                "kind": "remote",
+                                "run_dir": str((remote_meta.get(res["id"]) or {}).get("run_dir") or "./runs"),
+                                "meta": dict(remote_meta.get(res["id"]) or {}),
+                            }
 
         with self._lock:
             self._last_poll_ts = time.time()
@@ -458,6 +543,88 @@ class ObservatoryStateCollector:
             except Exception:
                 pass
             self._stop.wait(self.poll_interval)
+
+    # ott6: Run a small read-only python probe on a remote cluster and return stdout text.
+    # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+    def _remote_run_python(self, meta: Dict[str, Any], snippet: str, *args: str) -> Optional[str]:
+        cmd = ["ssh", "-p", str(meta.get("port", 22))]
+        if meta.get("key"):
+            cmd.extend(["-i", str(meta["key"])])
+        if meta.get("ssh_jump"):
+            cmd.extend(["-J", str(meta["ssh_jump"])])
+        extra = " ".join(shlex.quote(str(a)) for a in args)
+        remote_cmd = f"{snippet} {extra}".strip()
+        cmd.extend([
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=5",
+            f"{meta.get('user', 'root')}@{meta['ip']}",
+            remote_cmd,
+        ])
+        try:
+            r = subprocess.run(cmd, env=_clean_ssh_env(), capture_output=True, text=True, timeout=15)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout
+        except Exception:
+            pass
+        return None
+
+    # ott6: Return the conversation index for one cluster (local run_dir or remote SSH probe).
+    # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+    def get_conversation_index(self, cluster_id: str) -> Dict[str, Any]:
+        with self._lock:
+            src = dict(self._cluster_sources.get(str(cluster_id)) or {})
+        if not src:
+            return {"error": f"unknown cluster: {cluster_id}", "items": []}
+        if src.get("kind") == "local":
+            if summarize_conversations is None:
+                return {"error": "conversation module unavailable", "items": []}
+            rd = pathlib.Path(str(src.get("run_dir") or ""))
+            items = summarize_conversations(rd)
+            return {"cluster": str(cluster_id), "run_dir": str(rd), "items": items}
+        meta = src.get("meta") or {}
+        out = self._remote_run_python(meta, REMOTE_CONVERSATIONS_SNIPPET, str(src.get("run_dir") or "./runs"))
+        if not out:
+            return {"error": "remote conversation probe failed", "items": []}
+        try:
+            lines = [ln.strip() for ln in out.strip().splitlines() if ln.strip().startswith("{")]
+            parsed = json.loads(lines[-1]) if lines else {}
+            return {"cluster": str(cluster_id), "run_dir": str(src.get("run_dir") or ""), "items": parsed.get("items") or []}
+        except Exception as exc:
+            return {"error": f"remote conversation probe parse error: {exc}", "items": []}
+
+    # ott6: Return one round's full conversation for a cluster (local file read or remote SSH read).
+    # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+    def get_conversation_detail(self, cluster_id: str, agent_id: str, round_num: str) -> Dict[str, Any]:
+        with self._lock:
+            src = dict(self._cluster_sources.get(str(cluster_id)) or {})
+        if not src:
+            return {"error": f"unknown cluster: {cluster_id}"}
+        try:
+            rn = int(str(round_num).strip())
+        except Exception:
+            return {"error": "invalid round number"}
+        aid = str(agent_id or "").strip()
+        if not aid or "/" in aid or "\\" in aid or ".." in aid or aid.startswith("."):
+            return {"error": "invalid agent_id"}
+        rel = f"nested_workflows/{aid}/round_{rn:03d}/analyze_conversation.json"
+        if src.get("kind") == "local":
+            rd = pathlib.Path(str(src.get("run_dir") or ""))
+            try:
+                base = (rd / "nested_workflows").resolve()
+                fp = (base / aid / f"round_{rn:03d}" / "analyze_conversation.json").resolve()
+                if base not in fp.parents or not fp.is_file():
+                    return {"error": "conversation not found"}
+                return json.loads(fp.read_text(encoding="utf-8"))
+            except Exception as exc:
+                return {"error": f"failed to read conversation: {exc}"}
+        meta = src.get("meta") or {}
+        out = self._remote_run_python(meta, REMOTE_CONVERSATION_READ_SNIPPET, str(src.get("run_dir") or "./runs"), rel)
+        if not out:
+            return {"error": "remote conversation read failed"}
+        try:
+            return json.loads(out)
+        except Exception as exc:
+            return {"error": f"remote conversation parse error: {exc}"}
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
@@ -553,9 +720,34 @@ def serve_observatory(
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            # ott6: Read-only per-round analyze conversation endpoints (留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。)
+            if parsed.path in ("/api/conversations", "/api/conversation"):
+                qs = urllib.parse.parse_qs(parsed.query)
+                # ott6: tiny query-string accessor for conversation endpoints (留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。)
+                def _q(name: str) -> str:
+                    return str((qs.get(name) or [""])[0]).strip()
+                if parsed.path == "/api/conversations":
+                    cid = _q("cluster")
+                    payload = collector.get_conversation_index(cid) if cid else {"error": "missing cluster", "items": []}
+                    code = 200 if not payload.get("error") else 404
+                else:
+                    cid, aid, rnd = _q("cluster"), _q("agent"), _q("round")
+                    if not cid or not aid or not rnd:
+                        payload, code = {"error": "missing cluster/agent/round"}, 400
+                    else:
+                        payload = collector.get_conversation_detail(cid, aid, rnd)
+                        code = 200 if not payload.get("error") else (404 if "not found" in str(payload.get("error")) or "unknown cluster" in str(payload.get("error")) else 400)
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if parsed.path.startswith("/api/"):
                 err_body = json.dumps(
-                    {"error": f"Unknown API endpoint: {parsed.path}", "available_endpoints": ["/api/status", "/api/state"]},
+                    {"error": f"Unknown API endpoint: {parsed.path}", "available_endpoints": ["/api/status", "/api/state", "/api/conversations", "/api/conversation"]},
                     ensure_ascii=False,
                 ).encode("utf-8")
                 self.send_response(404)

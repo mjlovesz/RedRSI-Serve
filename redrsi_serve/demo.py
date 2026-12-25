@@ -158,6 +158,10 @@ def create_demo_run(runs_root: pathlib.Path) -> pathlib.Path:
         encoding="utf-8",
     )
 
+    # ott6: Seed a sample per-round analyze conversation so the 0-GPU Web demo can render the transcript tab.
+    # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+    _seed_demo_conversation(run_dir, t0)
+
     latest = runs_root / "latest"
     try:
         if latest.is_symlink() or latest.exists():
@@ -166,3 +170,138 @@ def create_demo_run(runs_root: pathlib.Path) -> pathlib.Path:
     except OSError:
         pass
     return run_dir
+
+
+# ott6: Writes a synthetic analyze_conversation.json/.md under the demo run dir (留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。)
+def _seed_demo_conversation(run_dir: pathlib.Path, t0: float) -> None:
+    """ott6: Seed demo nested_workflows/agent_coordinator/round_001 conversation artifacts.
+    留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+    conv_dir = pathlib.Path(run_dir) / "nested_workflows" / "agent_coordinator" / "round_001"
+    conv_dir.mkdir(parents=True, exist_ok=True)
+    inv_sys = "You are RedRSI-Serve's Bounded Investigative Coding Agent. Never guess blindly: inspect actual code/config/waterfall first."
+    inv_user = "## Specialist Role `global_coordinator` Investigation Context\n```json\n{\"round\": 1, \"step\": 1, \"budget\": {\"current_step\": 1, \"soft_limit_steps\": 5}}\n```"
+    inv_raw = json.dumps({"action": "tool", "tool": "read_file_range", "args": {"path": "python/sglang/srt/managers/scheduler.py", "start_line": 1, "end_line": 80}})
+    ana_sys = "You are RedRSI-Serve Specialist `agent_coordinator` (role=`global_coordinator`) executing Workflow Step 2/6: Analyze. Output a single JSON object."
+    ana_user = "## Investigation Report\n```json\n{\"decision\": {\"action\": \"propose_candidate\", \"summary\": \"Enable prefix-aware DP worker routing to eliminate cross-rank KV fragmentation\"}}\n```"
+    ana_obj = {
+        "summary": "Enable prefix-aware DP worker routing to eliminate cross-rank KV fragmentation",
+        "target_scope": "scheduler::dp_prefix_affinity_admission",
+        "inspect_targets": [{"file": "python/sglang/srt/managers/scheduler.py", "symbol": "Scheduler"}],
+        "fleet_actions": [],
+    }
+    ana_raw = json.dumps(ana_obj, ensure_ascii=False)
+    data = {
+        "schema_version": 1,
+        "kind": "analyze_conversation",
+        "agent_id": "agent_coordinator",
+        "role": "global_coordinator",
+        "round": 1,
+        "status": "completed",
+        "started_ts": t0 + 1560.0,
+        "updated_ts": t0 + 1572.0,
+        "turns": [
+            {
+                "turn": 1,
+                "phase": "investigate",
+                "call_id": "demo-inv-0001",
+                "ts": t0 + 1561.0,
+                "elapsed_s": 3.42,
+                "tok_s": 61.2,
+                "system_prompt": inv_sys,
+                "user_prompt": inv_user,
+                "messages": [{"role": "system", "content": inv_sys}, {"role": "user", "content": inv_user}],
+                "attempts": [{
+                    "attempt": 1,
+                    "messages": [{"role": "system", "content": inv_sys}, {"role": "user", "content": inv_user}],
+                    "raw_content": inv_raw,
+                    "reasoning_content": "",
+                    "finish_reason": "stop",
+                    "usage": {"prompt_tokens": 4200, "completion_tokens": 82},
+                    "error": "",
+                    "accepted": True,
+                    "elapsed_s": 3.42,
+                    "tok_s": 61.2,
+                }],
+                "raw_response": inv_raw,
+                "parsed_reply": {"action": "tool", "tool": "read_file_range", "args": {"path": "python/sglang/srt/managers/scheduler.py", "start_line": 1, "end_line": 80}},
+                "tool": {
+                    "step": 1,
+                    "tool": "read_file_range",
+                    "args": {"path": "python/sglang/srt/managers/scheduler.py", "start_line": 1, "end_line": 80},
+                    "ok": True,
+                    "novel_info": True,
+                    "output": "{\"ok\": true, \"path\": \"python/sglang/srt/managers/scheduler.py\", \"content\": \"class Scheduler:  # demo snippet\"}",
+                    "output_truncated": False,
+                    "output_chars": 86,
+                },
+            },
+            {
+                "turn": 2,
+                "phase": "analyze",
+                "call_id": "demo-ana-0002",
+                "ts": t0 + 1568.0,
+                "elapsed_s": 4.18,
+                "tok_s": 58.6,
+                "system_prompt": ana_sys,
+                "user_prompt": ana_user,
+                "messages": [{"role": "system", "content": ana_sys}, {"role": "user", "content": ana_user}],
+                "attempts": [{
+                    "attempt": 1,
+                    "messages": [{"role": "system", "content": ana_sys}, {"role": "user", "content": ana_user}],
+                    "raw_content": ana_raw,
+                    "reasoning_content": "",
+                    "finish_reason": "stop",
+                    "usage": {"prompt_tokens": 5100, "completion_tokens": 146},
+                    "error": "",
+                    "accepted": True,
+                    "elapsed_s": 4.18,
+                    "tok_s": 58.6,
+                }],
+                "raw_response": ana_raw,
+                "parsed_reply": ana_obj,
+                "tool": None,
+            },
+        ],
+    }
+    (conv_dir / "analyze_conversation.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    md = "\n".join([
+        "# Analyze Conversation — agent_coordinator / round 1",
+        "",
+        "- Role: `global_coordinator`",
+        "- Status: `completed`",
+        "- Turns: 2",
+        "",
+        "## Turn 1 · `investigate` · 3.42s · 61.2 tok/s",
+        "### System Prompt",
+        "~~~text",
+        inv_sys,
+        "~~~",
+        "### User Prompt",
+        "~~~text",
+        inv_user,
+        "~~~",
+        "### Attempt 1",
+        "~~~text",
+        inv_raw,
+        "~~~",
+        "",
+        "## Turn 2 · `analyze` · 4.18s · 58.6 tok/s",
+        "### System Prompt",
+        "~~~text",
+        ana_sys,
+        "~~~",
+        "### User Prompt",
+        "~~~text",
+        ana_user,
+        "~~~",
+        "### Attempt 1",
+        "~~~text",
+        ana_raw,
+        "~~~",
+        "### Parsed Reply",
+        "~~~json",
+        json.dumps(ana_obj, ensure_ascii=False, indent=2),
+        "~~~",
+        "",
+    ])
+    (conv_dir / "analyze_conversation.md").write_text(md, encoding="utf-8")

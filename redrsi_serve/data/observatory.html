@@ -113,6 +113,42 @@
     background: var(--panel); border: 1px dashed var(--border); border-radius: 14px; padding: 32px; text-align: center; color: var(--muted);
   }
   .empty-box code { background: #090e1c; color: #5eead4; padding: 4px 10px; border-radius: 6px; font-size: 13px; }
+  /* ott6: Analyze Conversations tab styles */
+  .conv-select {
+    background: #0e1629; color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 10px; font-size: 12.5px; max-width: 280px;
+  }
+  .conv-layout { display: grid; grid-template-columns: 320px 1fr; gap: 14px; }
+  @media (max-width: 980px) { .conv-layout { grid-template-columns: 1fr; } }
+  .conv-list { display: flex; flex-direction: column; gap: 8px; max-height: 70vh; overflow-y: auto; padding-right: 4px; }
+  .conv-item {
+    background: #10192e; border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; cursor: pointer;
+  }
+  .conv-item:hover { border-color: var(--teal); }
+  .conv-item.active { border-color: var(--teal); background: linear-gradient(180deg, rgba(20,184,166,0.14), #10192e); }
+  .conv-item-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 13px; font-weight: 700; }
+  .conv-item-sub { font-size: 11.5px; color: var(--muted); margin-top: 5px; line-height: 1.45; }
+  .conv-phase {
+    display: inline-block; font-size: 10.8px; font-weight: 700; padding: 1px 7px; border-radius: 99px;
+    background: rgba(59,130,246,0.18); color: #93c5fd; border: 1px solid rgba(59,130,246,0.35); margin-right: 4px; margin-top: 4px;
+  }
+  .conv-detail { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 10px; padding: 14px; min-height: 200px; }
+  .conv-detail-head { padding-bottom: 10px; border-bottom: 1px solid var(--border); margin-bottom: 12px; }
+  .turn-card { background: #0f172b; border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-bottom: 12px; }
+  .turn-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 12.5px; margin-bottom: 8px; }
+  .turn-num { font-weight: 800; color: #fff; }
+  .turn-meta { color: var(--muted); font-size: 11.5px; }
+  .turn-sec { margin-top: 8px; }
+  .turn-sec > summary { cursor: pointer; font-size: 12.5px; font-weight: 700; color: #cbd5e1; }
+  .pre-box {
+    background: #090e1c; border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; margin-top: 6px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; color: #c8d5ef;
+    white-space: pre-wrap; word-break: break-word; max-height: 420px; overflow: auto; line-height: 1.45;
+  }
+  .turn-tags { margin-left: auto; display: flex; gap: 6px; flex-wrap: wrap; }
+  .tag-ok { background: var(--green-bg); color: #34d399; }
+  .tag-err { background: rgba(239,68,68,0.16); color: #fca5a5; }
+  .tag-phase { background: rgba(139,92,246,0.18); color: #c4b5fd; }
 </style>
 </head>
 <body>
@@ -131,6 +167,7 @@
   <div class="tab-bar">
     <button class="tab-btn active" id="tab-live" onclick="switchTab('live')">🟢 Live Optimization Runs</button>
     <button class="tab-btn" id="tab-hist" onclick="switchTab('hist')">📊 Technical Report Benchmarks</button>
+    <button class="tab-btn" id="tab-conv" onclick="switchTab('conv')">🧠 Analyze Conversations</button>
   </div>
 
   <div class="kpi-strip" id="kpi-strip"></div>
@@ -152,6 +189,25 @@
     </div>
   </div>
 
+  <div id="conv-section" style="display:none;">
+    <div class="cluster-card">
+      <div class="c-head">
+        <div>
+          <div class="c-title" id="conv-title">🧠 Analyze Conversations</div>
+          <div class="c-meta" id="conv-sub">Per-round full LLM transcript (investigate / analyze / implement / doctor), captured at the harness layer</div>
+        </div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+          <select id="conv-cluster-select" class="conv-select" onchange="onConvClusterChange()"></select>
+          <button class="lang-btn" id="conv-refresh" onclick="loadConversationIndex(true)">↻ Refresh</button>
+        </div>
+      </div>
+      <div class="conv-layout">
+        <div class="conv-list" id="conv-list"></div>
+        <div class="conv-detail" id="conv-detail"></div>
+      </div>
+    </div>
+  </div>
+
 <script>
 const urlLang = new URLSearchParams(window.location.search).get('lang');
 let lang = urlLang || localStorage.getItem('redrsi_lang') || '__DEFAULT_LANG__';
@@ -159,6 +215,14 @@ if (lang !== 'zh' && lang !== 'en') lang = 'en';
 let currentTab = 'live';
 let selectedCluster = 'all';
 let latestData = null;
+// ott6: Analyze Conversations tab state
+let convIndex = null;
+let convCluster = '';
+let convSelectedKey = '';
+let convDetail = null;
+let convClusterSig = '';
+let convReqSeq = 0;
+let convDetailReq = 0;
 
 const T = {
   en: {
@@ -237,7 +301,31 @@ const T = {
     stRun: "RUNNING",
     stDone: "COMPLETED",
     stConv: "CONVERGED",
-    pollPrefix: "Poll"
+    pollPrefix: "Poll",
+    tabConv: "🧠 Analyze Conversations",
+    convTitle: "🧠 Analyze Conversations",
+    convSub: "Per-round full LLM transcript (investigate / analyze / implement / doctor), captured at the harness layer",
+    convRefresh: "↻ Refresh",
+    convEmpty: "No analyze conversation recorded yet. Run an optimization round (or `./redrsi-serve demo`) to populate it.",
+    convNoCluster: "No run selected.",
+    convTurns: "turns",
+    convUpdated: "Updated",
+    convStatus: "Status",
+    convSelectHint: "Select an agent round on the left to view its full transcript.",
+    convLoading: "Loading conversation...",
+    convError: "Failed to load",
+    convSystem: "System Prompt",
+    convUser: "User Prompt",
+    convParsed: "Parsed Reply",
+    convAttempts: "LLM Attempts",
+    convAttempt: "Attempt",
+    convTool: "Tool Call & Output",
+    convToolArgs: "Arguments",
+    convToolOut: "Output",
+    convRaw: "Raw Response",
+    convFinish: "finish_reason",
+    convUsage: "usage",
+    convNoAttempts: "No attempts recorded."
   },
   zh: {
     hdrTitle: "RedRSI-Serve 实时多智能体观测台",
@@ -315,7 +403,31 @@ const T = {
     stRun: "运行中",
     stDone: "预算完成",
     stConv: "搜索收敛",
-    pollPrefix: "轮询"
+    pollPrefix: "轮询",
+    tabConv: "🧠 分析对话",
+    convTitle: "🧠 分析对话 (Analyze Conversations)",
+    convSub: "每轮完整 LLM 对话留痕（investigate / analyze / implement / doctor），由 harness 层自动捕获",
+    convRefresh: "↻ 刷新",
+    convEmpty: "暂无 analyze 对话记录；跑一轮优化（或运行 `./redrsi-serve demo`）后即可看到。",
+    convNoCluster: "未选择任务。",
+    convTurns: "轮次",
+    convUpdated: "更新于",
+    convStatus: "状态",
+    convSelectHint: "在左侧选择一个 agent 的某一轮，查看完整对话。",
+    convLoading: "正在加载对话...",
+    convError: "加载失败",
+    convSystem: "System 提示词",
+    convUser: "User 提示词",
+    convParsed: "解析后的回复",
+    convAttempts: "LLM 尝试",
+    convAttempt: "尝试",
+    convTool: "工具调用与输出",
+    convToolArgs: "参数",
+    convToolOut: "输出",
+    convRaw: "原始回复",
+    convFinish: "finish_reason",
+    convUsage: "usage",
+    convNoAttempts: "暂无 attempt 记录。"
   }
 };
 
@@ -324,6 +436,9 @@ function toggleLang() {
   localStorage.setItem('redrsi_lang', lang);
   applyStaticI18n();
   if (latestData) renderAll(latestData);
+  // ott6: re-render conversation tab texts in the new language. 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+  if (convIndex) renderConversationIndex();
+  if (convDetail) renderConversationDetail();
 }
 
 function applyStaticI18n() {
@@ -334,21 +449,238 @@ function applyStaticI18n() {
   document.getElementById('lang-btn').textContent = t.langBtn;
   document.getElementById('tab-live').textContent = t.tabLive;
   document.getElementById('tab-hist').textContent = t.tabHist;
+  // ott6: i18n for the conversation tab. 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+  document.getElementById('tab-conv').textContent = t.tabConv;
   document.getElementById('rep-title').textContent = t.repTitle;
   document.getElementById('rep-sub').textContent = t.repSub;
+  document.getElementById('conv-title').textContent = t.convTitle;
+  document.getElementById('conv-sub').textContent = t.convSub;
+  document.getElementById('conv-refresh').textContent = t.convRefresh;
 }
 
 function switchTab(tab) {
+  // ott6: third tab support. 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
   currentTab = tab;
   document.getElementById('tab-live').classList.toggle('active', tab === 'live');
   document.getElementById('tab-hist').classList.toggle('active', tab === 'hist');
+  document.getElementById('tab-conv').classList.toggle('active', tab === 'conv');
   document.getElementById('live-section').style.display = tab === 'live' ? 'block' : 'none';
   document.getElementById('hist-section').style.display = tab === 'hist' ? 'block' : 'none';
+  document.getElementById('conv-section').style.display = tab === 'conv' ? 'block' : 'none';
+  if (tab === 'conv') {
+    loadConvClusters();
+    loadConversationIndex(false);
+  }
 }
 
 function selectCluster(cid) {
   selectedCluster = cid;
   if (latestData) renderAll(latestData);
+}
+
+// ott6: Analyze Conversations helpers (escape, cluster selector, index list, transcript viewer).
+// ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+function escHtml(v) {
+  return String(v === null || v === undefined ? '' : v)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
+// ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+function fmtTs(ts) {
+  if (!ts) return '—';
+  try { return new Date(Number(ts) * 1000).toLocaleString(); } catch (e) { return String(ts); }
+}
+
+// ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+function loadConvClusters() {
+  const sel = document.getElementById('conv-cluster-select');
+  if (!sel) return;
+  const clusters = (latestData && latestData.clusters) || [];
+  const ids = clusters.map(c => c.id);
+  const prevCluster = convCluster;
+  if (convCluster && !ids.includes(convCluster)) convCluster = '';
+  if (!convCluster) {
+    if (selectedCluster && selectedCluster !== 'all' && ids.includes(selectedCluster)) convCluster = selectedCluster;
+    else if (ids.length) convCluster = ids[0];
+  }
+  if (convCluster !== prevCluster) {
+    convSelectedKey = '';
+    convDetail = null;
+  }
+  const sig = ids.join('|') + '::' + convCluster;
+  if (sig === convClusterSig) return;
+  convClusterSig = sig;
+  if (!ids.length) {
+    sel.innerHTML = `<option value="">${escHtml(T[lang].convNoCluster)}</option>`;
+    return;
+  }
+  sel.innerHTML = clusters.map(c => `<option value="${escHtml(c.id)}" ${c.id === convCluster ? 'selected' : ''}>${escHtml(c.label || c.id)}</option>`).join('');
+}
+
+// ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+function onConvClusterChange() {
+  const sel = document.getElementById('conv-cluster-select');
+  convCluster = sel ? String(sel.value || '') : '';
+  convClusterSig = '';
+  convSelectedKey = '';
+  convDetail = null;
+  convIndex = null;
+  renderConversationDetail();
+  loadConversationIndex(true);
+}
+
+// ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+async function loadConversationIndex(force) {
+  if (!convCluster) {
+    convIndex = { items: [] };
+    renderConversationIndex();
+    renderConversationDetail();
+    return;
+  }
+  const reqId = ++convReqSeq;
+  try {
+    const r = await fetch(`/api/conversations?cluster=${encodeURIComponent(convCluster)}`, { cache: 'no-store' });
+    const data = await r.json();
+    if (reqId !== convReqSeq) return;
+    convIndex = data;
+    renderConversationIndex();
+    if (!convDetail) renderConversationDetail();
+  } catch (e) {
+    if (reqId !== convReqSeq) return;
+    convIndex = { error: String(e), items: [] };
+    renderConversationIndex();
+  }
+}
+
+// ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+function renderConversationIndex() {
+  const t = T[lang];
+  const box = document.getElementById('conv-list');
+  const detail = document.getElementById('conv-detail');
+  if (!box) return;
+  const items = (convIndex && convIndex.items) || [];
+  if (convIndex && convIndex.error) {
+    box.innerHTML = `<div class="empty-box" style="padding:18px;">${escHtml(t.convError)}: ${escHtml(convIndex.error)}</div>`;
+    return;
+  }
+  if (!items.length) {
+    box.innerHTML = `<div class="empty-box" style="padding:18px;">${escHtml(t.convEmpty)}</div>`;
+    if (!convDetail && detail) detail.innerHTML = `<div style="color:#95a7c9;font-size:12.5px;">${escHtml(t.convSelectHint)}</div>`;
+    return;
+  }
+  box.innerHTML = items.map(it => {
+    const aid = String(it.agent_id || '');
+    const round = Number(it.round || 0);
+    const key = aid + '::' + round;
+    const phases = (it.phases || []).map(p => `<span class="conv-phase">${escHtml(p)}</span>`).join('');
+    const statusColor = it.status === 'running' ? '#fbbf24' : (it.status === 'error' ? '#fca5a5' : '#34d399');
+    const encAid = encodeURIComponent(aid);
+    return `<div class="conv-item ${key === convSelectedKey ? 'active' : ''}">
+      <div class="conv-item-head" onclick="selectConversation(decodeURIComponent('${encAid}'), ${round})">
+        <span>${escHtml(it.role || aid)} · R${round}</span>
+        <span style="font-size:11px;color:${statusColor};">${escHtml(it.status || '')}</span>
+      </div>
+      <div class="conv-item-sub" onclick="selectConversation(decodeURIComponent('${encAid}'), ${round})">
+        ${Number(it.turn_count || 0)} ${escHtml(t.convTurns)} · ${escHtml(t.convUpdated)} ${escHtml(fmtTs(it.updated_ts))}
+      </div>
+      <div class="conv-item-sub">${phases}</div>
+    </div>`;
+  }).join('');
+}
+
+// ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+async function selectConversation(agentId, round) {
+  convSelectedKey = String(agentId) + '::' + Number(round);
+  renderConversationIndex();
+  const detail = document.getElementById('conv-detail');
+  const t = T[lang];
+  if (detail) detail.innerHTML = `<div style="color:#95a7c9;font-size:12.5px;">${escHtml(t.convLoading)}</div>`;
+  const reqId = ++convDetailReq;
+  try {
+    const r = await fetch(
+      `/api/conversation?cluster=${encodeURIComponent(convCluster)}&agent=${encodeURIComponent(agentId)}&round=${encodeURIComponent(round)}`,
+      { cache: 'no-store' }
+    );
+    const data = await r.json();
+    if (reqId !== convDetailReq) return;
+    if (data && data.error) {
+      convDetail = null;
+      if (detail) detail.innerHTML = `<div style="color:#fca5a5;">${escHtml(t.convError)}: ${escHtml(data.error)}</div>`;
+      return;
+    }
+    convDetail = data;
+    renderConversationDetail();
+  } catch (e) {
+    if (reqId !== convDetailReq) return;
+    convDetail = null;
+    if (detail) detail.innerHTML = `<div style="color:#fca5a5;">${escHtml(t.convError)}: ${escHtml(String(e))}</div>`;
+  }
+}
+
+// ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+function renderConversationDetail() {
+  const t = T[lang];
+  const detail = document.getElementById('conv-detail');
+  if (!detail) return;
+  if (!convDetail) {
+    detail.innerHTML = `<div style="color:#95a7c9;font-size:12.5px;">${escHtml(t.convSelectHint)}</div>`;
+    return;
+  }
+  const d = convDetail;
+  const turns = d.turns || [];
+  const head = `<div class="conv-detail-head">
+    <div style="font-size:15px;font-weight:800;">${escHtml(d.agent_id || '')}
+      <span class="badge b-eng">${escHtml(d.role || '')}</span>
+      <span class="badge b-init">Round ${Number(d.round || 0)}</span>
+    </div>
+    <div class="c-meta">${escHtml(t.convStatus)}: ${escHtml(d.status || '')} · ${escHtml(t.convUpdated)}: ${escHtml(fmtTs(d.updated_ts))} · ${Number(turns.length)} ${escHtml(t.convTurns)}</div>
+  </div>`;
+  detail.innerHTML = head + turns.map(renderTurn).join('');
+}
+
+// ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+function renderTurn(turn, idx) {
+  const t = T[lang];
+  const n = Number(turn.turn || (idx + 1));
+  const phase = String(turn.phase || 'unknown');
+  const attempts = turn.attempts || [];
+  const secs = [];
+  if (turn.system_prompt) {
+    secs.push(`<details class="turn-sec"><summary>${escHtml(t.convSystem)} (${String(turn.system_prompt).length} chars)</summary><pre class="pre-box">${escHtml(turn.system_prompt)}</pre></details>`);
+  }
+  if (turn.user_prompt) {
+    secs.push(`<details class="turn-sec"><summary>${escHtml(t.convUser)} (${String(turn.user_prompt).length} chars)</summary><pre class="pre-box">${escHtml(turn.user_prompt)}</pre></details>`);
+  }
+  if (turn.parsed_reply !== null && turn.parsed_reply !== undefined) {
+    secs.push(`<details class="turn-sec" open><summary>${escHtml(t.convParsed)}</summary><pre class="pre-box">${escHtml(JSON.stringify(turn.parsed_reply, null, 2))}</pre></details>`);
+  }
+  if (turn.tool && typeof turn.tool === 'object') {
+    const tl = turn.tool;
+    const outNote = tl.output_truncated ? ` (truncated ${String(tl.output || '').length}/${Number(tl.output_chars || 0)} chars)` : '';
+    secs.push(`<details class="turn-sec"><summary>${escHtml(t.convTool)}: ${escHtml(tl.tool || '')} ${tl.ok ? '✅' : '⚠️'}</summary>
+      <div class="turn-meta" style="margin-top:6px;">${escHtml(t.convToolArgs)}</div><pre class="pre-box">${escHtml(JSON.stringify(tl.args || {}, null, 2))}</pre>
+      <div class="turn-meta" style="margin-top:6px;">${escHtml(t.convToolOut)}${escHtml(outNote)}</div><pre class="pre-box">${escHtml(tl.output || '')}</pre></details>`);
+  }
+  if (attempts.length) {
+    const attHtml = attempts.map(a => {
+      const tags = [];
+      tags.push(a.accepted ? `<span class="badge tag-ok">accepted</span>` : `<span class="badge tag-err">rejected</span>`);
+      if (a.finish_reason) tags.push(`<span class="turn-meta">${escHtml(t.convFinish)}: ${escHtml(a.finish_reason)}</span>`);
+      tags.push(`<span class="turn-meta">${escHtml(t.convUsage)}: ${escHtml(JSON.stringify(a.usage || {}))}</span>`);
+      const err = a.error ? `<div style="color:#fca5a5;font-size:11.5px;margin-top:4px;">${escHtml(a.error)}</div>` : '';
+      return `<div style="margin-top:8px;"><div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;"><b style="font-size:12px;">${escHtml(t.convAttempt)} ${Number(a.attempt || 1)}</b>${tags.join('')}</div>${err}
+        <details class="turn-sec"><summary>${escHtml(t.convRaw)} (${String(a.raw_content || '').length} chars)</summary><pre class="pre-box">${escHtml(a.raw_content || '')}</pre></details></div>`;
+    }).join('');
+    secs.push(`<details class="turn-sec" open><summary>${escHtml(t.convAttempts)} (${attempts.length})</summary>${attHtml}</details>`);
+  } else {
+    secs.push(`<div class="turn-meta">${escHtml(t.convNoAttempts)}</div>`);
+  }
+  return `<div class="turn-card"><div class="turn-head">
+      <span class="turn-num">Turn ${n}</span>
+      <span class="badge tag-phase">${escHtml(phase)}</span>
+      <span class="turn-meta">${Number(turn.elapsed_s || 0).toFixed(2)}s · ${Number(turn.tok_s || 0).toFixed(1)} tok/s · ${escHtml(fmtTs(turn.ts))}</span>
+    </div>${secs.join('')}</div>`;
 }
 
 function fmtSec(s) {
@@ -462,6 +794,13 @@ function renderAll(data) {
       <thead><tr><th>${t.rCluster}</th><th>${t.rModel}</th><th>${t.rEngine}</th><th>${t.rRegime}</th><th>${t.rBase}</th><th>${t.rBest}</th><th>${t.rSpeedup}</th><th>${t.rEval}</th><th>${t.rBusy}</th><th>${t.rFid}</th></tr></thead>
       <tbody>${hRows}</tbody>
     </table>`;
+
+  // ott6: keep the Analyze Conversations cluster selector in sync with live runs. 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+  if (currentTab === 'conv') {
+    const prevConvCluster = convCluster;
+    loadConvClusters();
+    if (convCluster && (convCluster !== prevConvCluster || !convIndex)) loadConversationIndex(false);
+  }
 }
 
 function renderClusterCard(c) {
