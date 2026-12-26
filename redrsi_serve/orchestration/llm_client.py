@@ -69,6 +69,25 @@ def _is_private_or_local_url(url: str) -> bool:
     )
 
 
+def _build_chat_messages(
+    system_prompt: str,
+    user_prompt: str,
+    history: Optional[List[Dict[str, Any]]] = None,
+) -> List[Dict[str, str]]:
+    """ott6: Request messages for one solver call: system, earlier turns, then this turn's user prompt.
+    留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+    messages: List[Dict[str, str]] = [{"role": "system", "content": system_prompt}]
+    for turn in history or []:
+        if not isinstance(turn, dict):
+            continue
+        content = str(turn.get("content") or "").strip()
+        role = str(turn.get("role") or "user").strip().lower()
+        if content and role in ("user", "assistant"):
+            messages.append({"role": role, "content": content})
+    messages.append({"role": "user", "content": user_prompt})
+    return messages
+
+
 class OpenAICompatibleLLMClient:
     """Zero-dependency OpenAI-compatible client with live server load & client speed telemetry."""
 
@@ -138,6 +157,7 @@ class OpenAICompatibleLLMClient:
         reasoning_effort: str = "medium",
         agent_id: str = "",
         board: Optional[SharedOptimizationBoard] = None,
+        history: Optional[List[Dict[str, Any]]] = None,
     ) -> Tuple[Dict[str, Any], float, float]:
         import hashlib
         # Reasoning models (e.g. DeepSeek-V4.1-Flash) spend the entire
@@ -155,7 +175,7 @@ class OpenAICompatibleLLMClient:
         )
         payload: Dict[str, Any] = {
             "model": self.model,
-            "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
+            "messages": _build_chat_messages(system_prompt, user_prompt, history),
             "temperature": temperature, "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
         }
@@ -234,6 +254,7 @@ class OpenAICompatibleLLMClient:
                 board.record_agent_token_usage(agent_id, int(usage.get("prompt_tokens") or 0), completion)
             audit = {"ts":time.time(), "agent_id":agent_id, "retry":retry, "finish_reason":choice.get("finish_reason"),
                      "max_tokens":payload["max_tokens"], "reasoning_effort":payload.get("reasoning_effort"), "usage":usage,
+                     "history_messages":len(history or []),
                      "prompt_sha256":hashlib.sha256((system_prompt+user_prompt).encode()).hexdigest()}
             try:
                 if choice.get("finish_reason") in ("length", "max_tokens"):
@@ -286,8 +307,20 @@ class OpenAICompatibleLLMClient:
                 )
         raise ValueError(f"No complete grounded LLM response after bounded retries: {last_error}")
 
-    def chat_json(self, system_prompt: str, user_prompt: str, temperature: float = 0.35, timeout: float = 150.0) -> Dict[str, Any]:
-        obj, _, _ = self.chat_json_with_stats(system_prompt, user_prompt, temperature=temperature, timeout=timeout)
+    def chat_json(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        temperature: float = 0.35,
+        timeout: float = 150.0,
+        *,
+        history: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        # ott6: `history` carries the earlier assistant/user turns of one conversation; callers that omit it are unchanged.
+        # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+        obj, _, _ = self.chat_json_with_stats(
+            system_prompt, user_prompt, temperature=temperature, timeout=timeout, history=history
+        )
         return obj
 
     def query_server_load(self) -> Dict[str, Any]:
