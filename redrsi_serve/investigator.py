@@ -16,6 +16,11 @@ Implements Section II.1 & III.1 of the RedRSI-Serve Next-Gen Architecture:
 - **Pluggable Backends**:
   - `NativeReActInvestigator` (default, zero external CLI dependency)
   - `ExternalCLIInvestigator` (optional `codex` / `claude` CLI read-only adapter)
+- **Multi-Turn Conversation** (`REDRSI_LLM_MULTI_TURN=1`):
+  Earlier steps are replayed to the solver as real `assistant` / `user` messages
+  (`ConversationHistory`) instead of the `prior_steps` block inside one prompt.
+- **Runtime-Tunable Limits**: tool-output preview size, context budget, step/second
+  budget and LLM timeout are read from `REDRSI_INV_*` env vars.
 - **Cross-Round Persistent Memory (`TaskNotesManager`)**:
   Maintains `TASK_NOTES.md` + `task_notes.json` across all rounds so validated facts,
   falsified hypotheses, and open clues never reset between rounds.
@@ -27,12 +32,14 @@ import ast
 import dataclasses
 import hashlib
 import json
+import math
+import os
 import pathlib
 import re
 import shutil
 import subprocess
 import time
-from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
 
 # ott6: Harness-level conversation capture hook (留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。)
 try:
@@ -63,6 +70,260 @@ class InvestigationBudget:
     def __post_init__(self) -> None:
         self.soft_steps = max(1, min(self.soft_steps, self.hard_steps))
         self.soft_sec = max(5.0, min(float(self.soft_sec), float(self.hard_sec)))
+
+    @classmethod
+    def from_workflow_config(
+        cls, wf_cfg: Dict[str, Any], env: Optional[Mapping[str, str]] = None
+    ) -> "InvestigationBudget":
+        """ott6: Per-round budget from the workflow config; `REDRSI_INV_*` env vars take precedence.
+        留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+        env = os.environ if env is None else env
+        return cls(
+            soft_steps=int(env.get("REDRSI_INV_SOFT_STEPS") or wf_cfg["inv_soft_steps"]),
+            soft_sec=float(env.get("REDRSI_INV_SOFT_SEC") or wf_cfg["inv_soft_sec"]),
+            hard_steps=int(env.get("REDRSI_INV_HARD_STEPS") or wf_cfg["inv_hard_steps"]),
+            hard_sec=float(env.get("REDRSI_INV_HARD_SEC") or wf_cfg["inv_hard_sec"]),
+        )
+
+
+# ---------------------------------------------------------------------------
+# ott6: Runtime-tunable investigation limits. Every value is read from the
+# environment when used, so `.redrsi.env` can raise it for a slow solver backend
+# (for example a Codex-backed mock LLM endpoint) without a code change.
+# ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+# ---------------------------------------------------------------------------
+
+STEP_PREVIEW_CHARS = 6000
+CONTEXT_CHARS = 40000
+PRIOR_STEPS_WINDOW = 6
+DEFAULT_LLM_TIMEOUT_SEC = 120.0
+MULTI_TURN_ENV = "REDRSI_LLM_MULTI_TURN"
+
+
+def _env_number(name: str, default, minimum: float, env: Optional[Mapping[str, str]] = None):
+    """ott6: Positive int/float env var, or `default` when unset, blank, malformed or non-finite.
+    留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+    raw = (os.environ if env is None else env).get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value) or value <= 0:
+        return default
+    value = max(float(minimum), value)
+    return int(value) if isinstance(default, int) else value
+
+
+def step_preview_chars(env: Optional[Mapping[str, str]] = None) -> int:
+    """ott6: Max chars of one tool output replayed to the solver (`REDRSI_INV_STEP_CHARS`).
+    留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+    return _env_number("REDRSI_INV_STEP_CHARS", STEP_PREVIEW_CHARS, 200, env)
+
+
+def context_chars(env: Optional[Mapping[str, str]] = None) -> int:
+    """ott6: Total chars of earlier steps replayed to the solver (`REDRSI_INV_CONTEXT_CHARS`).
+    留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+    return _env_number("REDRSI_INV_CONTEXT_CHARS", CONTEXT_CHARS, 1000, env)
+
+
+def prior_steps_window(env: Optional[Mapping[str, str]] = None) -> int:
+    """ott6: How many earlier steps the single-turn `prior_steps` block keeps (`REDRSI_INV_PRIOR_STEPS`).
+    留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+    return _env_number("REDRSI_INV_PRIOR_STEPS", PRIOR_STEPS_WINDOW, 1, env)
+
+
+def investigation_llm_timeout(
+    default: float = DEFAULT_LLM_TIMEOUT_SEC, env: Optional[Mapping[str, str]] = None
+) -> float:
+    """ott6: HTTP timeout in seconds for one investigator step (`REDRSI_INV_LLM_TIMEOUT_SEC`).
+    留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+    return _env_number("REDRSI_INV_LLM_TIMEOUT_SEC", default, 1.0, env)
+
+
+def multi_turn_enabled(env: Optional[Mapping[str, str]] = None) -> bool:
+    """ott6: Whether investigator steps carry earlier turns as assistant/user messages (`REDRSI_LLM_MULTI_TURN`).
+    留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+    raw = str((os.environ if env is None else env).get(MULTI_TURN_ENV, "")).strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
+def _dumps(value: Any) -> str:
+    """ott6: JSON text for a tool result, falling back to `str()` for non-serialisable values.
+    留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _truncate_text(text: str, limit: int) -> str:
+    """ott6: Cut `text` to `limit` chars and say how many were dropped.
+    留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f" ...[truncated {len(text) - limit} chars]"
+
+
+def _clip_payload(value: Any, limit: int) -> Any:
+    """ott6: Shrink one tool result to about `limit` chars without losing its shape.
+    Small fields stay intact and hand their leftover budget to the large ones, lists
+    keep whole leading items and say how many were dropped, anything else is cut as text.
+    留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+    if len(_dumps(value)) <= limit:
+        return value
+    if isinstance(value, dict) and value:
+        sizes = {k: len(_dumps(v)) for k, v in value.items()}
+        keep = {k for k, size in sizes.items() if size <= 200}
+        rest = [k for k in sizes if k not in keep]
+        budget = max(200, limit - sum(sizes[k] for k in keep))
+        quota = max(200, budget // max(1, len(rest)))
+        while True:
+            fits = [k for k in rest if sizes[k] <= quota]
+            if not fits:
+                break
+            keep.update(fits)
+            rest = [k for k in rest if k not in keep]
+            budget = max(200, budget - sum(sizes[k] for k in fits))
+            quota = max(200, budget // max(1, len(rest)))
+        clipped = {k: (v if k in keep else _clip_payload(v, quota)) for k, v in value.items()}
+    elif isinstance(value, list):
+        clipped = _clip_list(value, limit)
+    else:
+        return _truncate_text(_dumps(value), limit)
+    if len(_dumps(clipped)) > int(limit * 1.2):
+        return _truncate_text(_dumps(value), limit)
+    return clipped
+
+
+def _clip_list(items: List[Any], limit: int) -> List[Any]:
+    """ott6: Keep whole leading list items within about `limit` chars and mark how many were dropped.
+    留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+    out: List[Any] = []
+    used = 30
+    for idx, item in enumerate(items):
+        size = len(_dumps(item))
+        if out and used + size > limit:
+            out.append(f"...[{len(items) - idx} more items dropped]")
+            break
+        out.append(item if size <= limit - used else _clip_payload(item, max(200, limit - used)))
+        used += size + 2
+    return out
+
+
+def _fit_prior_steps(recent: List[Dict[str, Any]], max_total_chars: int) -> List[Dict[str, Any]]:
+    """ott6: Copy of the latest trace steps whose previews together fit the context budget.
+    The oldest tool outputs are replaced by a short note first, so the most recent
+    evidence is always replayed in full. Used by the single-turn `prior_steps` block.
+    留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+    out = [dict(entry) for entry in recent]
+    with_preview = [i for i, entry in enumerate(out) if isinstance(entry.get("output_preview"), str)]
+    total = sum(len(out[i]["output_preview"]) for i in with_preview)
+    pos = 0
+    while total > max_total_chars and pos < len(with_preview) - 1:
+        i = with_preview[pos]
+        old = out[i]["output_preview"]
+        out[i]["output_preview"] = f"[dropped {len(old)} chars to fit the investigation context budget]"
+        total += len(out[i]["output_preview"]) - len(old)
+        pos += 1
+    return out
+
+
+class ConversationHistory:
+    """ott6: Multi-turn message log for one investigation round.
+
+    Holds the alternating turns of a round without the system message: each
+    `assistant` turn is the solver's JSON action and each `user` turn is the tool
+    result or budget notice it got back. `snapshot()` returns what may be replayed
+    before the next step under the context budget, dropping whole oldest turns
+    first; `pending_user` is the current step's own user message.
+    留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+
+    def __init__(self, max_total_chars: Optional[int] = None, env: Optional[Mapping[str, str]] = None) -> None:
+        self.max_total_chars = int(max_total_chars if max_total_chars is not None else context_chars(env))
+        self.messages: List[Dict[str, str]] = []
+        self.pending_user: str = ""
+
+    def add_assistant(self, reply: Dict[str, Any]) -> None:
+        """ott6: Record the solver's action for this step.
+        留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+        self.messages.append({"role": "assistant", "content": json.dumps(reply, ensure_ascii=False)})
+        self.pending_user = ""
+
+    def add_user(self, content: str) -> None:
+        """ott6: Record what the solver gets back for this step; it becomes the next step's user message.
+        留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+        self.messages.append({"role": "user", "content": content})
+        self.pending_user = content
+
+    def snapshot(self) -> Tuple[List[Dict[str, str]], int]:
+        """ott6: Return `(earlier_turns, omitted_turns)` for the next step, excluding that step's own user message.
+        留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+        earlier = self.messages[:-1] if self.pending_user else list(self.messages)
+        start = 0
+        omitted = 0
+        while start + 1 < len(earlier) and sum(len(m["content"]) for m in earlier[start:]) > self.max_total_chars:
+            start += 2
+            omitted += 1
+        return [dict(m) for m in earlier[start:]], omitted
+
+
+def _tool_turn_text(
+    step_idx: int,
+    trace_entry: Dict[str, Any],
+    result: Any,
+    *,
+    budget: InvestigationBudget,
+    allowed_steps: int,
+    allowed_sec: float,
+    elapsed: float,
+) -> str:
+    """ott6: The user message that hands one tool result back to the solver in multi-turn mode.
+    留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+    body = json.dumps(
+        {
+            "tool": trace_entry.get("tool"),
+            "args": trace_entry.get("args"),
+            "ok": bool(trace_entry.get("ok")),
+            "novel_info": bool(trace_entry.get("novel_info")),
+            "result": result,
+        },
+        ensure_ascii=False,
+    )
+    return (
+        f"## Result of your step-{step_idx} tool call\n```json\n{body}\n```\n"
+        f"Budget now: step {step_idx} done, soft limit {allowed_steps} steps / {allowed_sec:.0f}s, "
+        f"hard cap {budget.hard_steps} steps / {budget.hard_sec:.0f}s, elapsed {elapsed:.1f}s."
+    )
+
+
+def _budget_turn_text(
+    step_idx: int,
+    *,
+    granted: bool,
+    reason: str,
+    allowed_steps: int,
+    allowed_sec: float,
+    budget: InvestigationBudget,
+    elapsed: float,
+) -> str:
+    """ott6: The user message that reports an `extend_budget` decision to the solver in multi-turn mode.
+    留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。"""
+    limits = (
+        f"soft limit {allowed_steps} steps / {allowed_sec:.0f}s, "
+        f"hard cap {budget.hard_steps} steps / {budget.hard_sec:.0f}s"
+    )
+    if granted:
+        return (
+            f"## Budget extended after your step-{step_idx} request\n"
+            f"Reason accepted: {reason[:300]}\nBudget now: {limits}, elapsed {elapsed:.1f}s."
+        )
+    return (
+        f"## Budget extension refused after your step-{step_idx} request\n"
+        f"Why: {reason[:300] or 'the request gave no justification or new clue'}\n"
+        f"Budget unchanged: {limits}, elapsed {elapsed:.1f}s."
+    )
 
 
 class TaskNotesManager:
@@ -347,13 +608,21 @@ class NativeReActInvestigator:
     - Soft budget `5 steps / 45s`, extendable via `extend_budget(reason)` up to `15 steps / 180s`
     - Immediate auto-stop after `2` consecutive zero-new-information steps
     - Explicit `INSUFFICIENT_EVIDENCE` support when runtime evidence cannot yet justify a patch
+    - With a `ConversationHistory`, earlier steps are replayed to the `step_runner_fn`
+      as real assistant/user turns (`step_ctx["conversation"]` + `step_ctx["turn_prompt"]`)
+      and the single-turn `prior_steps` block is omitted
     """
 
     def __init__(
         self,
         step_runner_fn: Callable[[str, str, Dict[str, Any], pathlib.Path], Tuple[Dict[str, Any], Dict[str, int]]],
+        *,
+        conversation: Optional[ConversationHistory] = None,
     ) -> None:
+        # ott6: `conversation` turns on multi-turn replay; without it the loop behaves exactly as before.
+        # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
         self.step_runner_fn = step_runner_fn
+        self.conversation = conversation
 
     def investigate(
         self,
@@ -399,9 +668,21 @@ class NativeReActInvestigator:
                 "allowed_tools": list(InvestigationToolbox.ALLOWED_TOOLS),
                 "tool_arguments": InvestigationToolbox.TOOL_ARGUMENTS,
                 "task_notes_md": task_notes.render_markdown(max_items=8),
-                "prior_steps": steps_trace[-6:],
-                "runtime_overview": context,
             }
+            if self.conversation is None:
+                # ott6: Single-turn mode keeps the `prior_steps` block, sized by `REDRSI_INV_PRIOR_STEPS` / `REDRSI_INV_CONTEXT_CHARS`.
+                # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+                step_ctx["prior_steps"] = _fit_prior_steps(
+                    steps_trace[-prior_steps_window():], context_chars()
+                )
+            step_ctx["runtime_overview"] = context
+            if self.conversation is not None:
+                # ott6: Multi-turn mode replays earlier turns as real assistant/user messages instead of `prior_steps`.
+                # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+                earlier, omitted_turns = self.conversation.snapshot()
+                step_ctx["conversation"] = earlier
+                step_ctx["conversation_omitted_turns"] = omitted_turns
+                step_ctx["turn_prompt"] = self.conversation.pending_user
             prompt = (
                 "You are RedRSI-Serve's Bounded Investigative Coding Agent. "
                 "Never guess blindly: inspect actual code/config/waterfall first. "
@@ -410,6 +691,10 @@ class NativeReActInvestigator:
             reply, usage = self.step_runner_fn(f"investigate_s{step_idx:02d}", prompt, step_ctx, out_dir)
             for uk in usage_total:
                 usage_total[uk] += int((usage or {}).get(uk, 0) or 0)
+            if self.conversation is not None:
+                # ott6: The solver's action becomes this step's assistant turn.
+                # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+                self.conversation.add_assistant(dict(reply or {}))
 
             action = str((reply or {}).get("action") or "").strip().lower()
             if action in ("propose_candidate", "insufficient_evidence"):
@@ -440,6 +725,20 @@ class NativeReActInvestigator:
                             "reason": reason,
                         }
                     )
+                    if self.conversation is not None:
+                        # ott6: Tell the solver the budget really grew; in multi-turn mode this is the next user message.
+                        # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+                        self.conversation.add_user(
+                            _budget_turn_text(
+                                step_idx,
+                                granted=True,
+                                reason=reason,
+                                allowed_steps=allowed_steps,
+                                allowed_sec=allowed_sec,
+                                budget=budget,
+                                elapsed=time.monotonic() - t0,
+                            )
+                        )
                 else:
                     zero_info_streak += 1
                     steps_trace.append(
@@ -450,6 +749,20 @@ class NativeReActInvestigator:
                             "reason": reason or "missing_justification_or_new_clue",
                         }
                     )
+                    if self.conversation is not None:
+                        # ott6: A refused extension is reported back to the solver the same way.
+                        # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+                        self.conversation.add_user(
+                            _budget_turn_text(
+                                step_idx,
+                                granted=False,
+                                reason=reason or "missing_justification_or_new_clue",
+                                allowed_steps=allowed_steps,
+                                allowed_sec=allowed_sec,
+                                budget=budget,
+                                elapsed=time.monotonic() - t0,
+                            )
+                        )
                     if zero_info_streak >= budget.max_zero_info_streak:
                         stop_reason = "zero_new_info_auto_stop"
                         break
@@ -491,17 +804,33 @@ class NativeReActInvestigator:
             except Exception:
                 pass
 
-            steps_trace.append(
-                {
-                    "step": step_idx,
-                    "action": "tool",
-                    "tool": tool_name,
-                    "args": tool_args,
-                    "ok": bool(tool_out.get("ok")),
-                    "novel_info": is_novel,
-                    "output_preview": json.dumps(tool_out, ensure_ascii=False)[:600],
-                }
-            )
+            # ott6: One tool result is replayed to the solver up to `REDRSI_INV_STEP_CHARS` (was a fixed 600 chars).
+            # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+            clipped_result = _clip_payload(tool_out, step_preview_chars())
+            trace_entry = {
+                "step": step_idx,
+                "action": "tool",
+                "tool": tool_name,
+                "args": tool_args,
+                "ok": bool(tool_out.get("ok")),
+                "novel_info": is_novel,
+                "output_preview": _dumps(clipped_result),
+            }
+            steps_trace.append(trace_entry)
+            if self.conversation is not None:
+                # ott6: In multi-turn mode the clipped result is this step's user turn.
+                # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+                self.conversation.add_user(
+                    _tool_turn_text(
+                        step_idx,
+                        trace_entry,
+                        clipped_result,
+                        budget=budget,
+                        allowed_steps=allowed_steps,
+                        allowed_sec=allowed_sec,
+                        elapsed=time.monotonic() - t0,
+                    )
+                )
             if zero_info_streak >= budget.max_zero_info_streak:
                 stop_reason = "zero_new_info_auto_stop"
                 break

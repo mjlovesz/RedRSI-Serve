@@ -42,10 +42,13 @@ from redrsi_serve.board import (
 )
 from redrsi_serve.fast_screen import validate_topology_memory_coupling
 from redrsi_serve.investigator import (
+    ConversationHistory,
     InvestigationBudget,
     InvestigationToolbox,
     NativeReActInvestigator,
     TaskNotesManager,
+    investigation_llm_timeout,
+    multi_turn_enabled,
 )
 from redrsi_serve.orchestration.workflow_helpers import (
     ENGINE_SUBTRACKS,
@@ -71,6 +74,17 @@ def _write_json_artifact(path: pathlib.Path, payload: Dict[str, Any]) -> str:
     tmp.write_text(raw + "\n", encoding="utf-8")
     tmp.replace(path)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+# ott6: Fixed reminder appended to every later-step user message in multi-turn investigation mode.
+# ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+_MULTI_TURN_STEP_FOOTER = (
+    "\n\nThat was the outcome of your previous tool call. Continue the investigation and reply with ONE JSON object only: "
+    'either {"action":"tool","tool":"read_file_range|search_codebase|inspect_runtime_state|check_python_syntax|request_micro_probe","args":{...}} '
+    'for another read-only inspection, {"action":"extend_budget","reason":"..."} to ask for more steps, '
+    'or {"action":"propose_candidate","summary":"exact hypothesis & mechanism","inspect_targets":[{"file":"...","symbol":"..."}],"open_clues":[...]} '
+    "once the exact file/symbol or CLI flag is verified. Do not add prose outside the JSON object."
+)
 
 
 class ParallelNestedWorkflowRunner:
@@ -293,7 +307,10 @@ class ParallelNestedWorkflowRunner:
         timeout: float = 210.0,
         max_tokens: int = 4096,
         reasoning_effort: str = "medium",
+        history: Optional[List[Dict[str, str]]] = None,
     ) -> Tuple[Dict[str, Any], float, float]:
+        # ott6: `history` carries earlier assistant/user turns of one conversation; callers that omit it are unchanged.
+        # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
         try:
             return self.llm.chat_json_with_stats(
                 sys_p,
@@ -304,6 +321,7 @@ class ParallelNestedWorkflowRunner:
                 reasoning_effort=reasoning_effort,
                 agent_id=self.agent_id,
                 board=self.board,
+                history=history,
             )
         except TypeError:
             return self.llm.chat_json_with_stats(sys_p, user_p, temperature=temperature, timeout=timeout)
@@ -673,9 +691,15 @@ class ParallelNestedWorkflowRunner:
                     if self.board.engine_internal_only
                     else ""
                 )
+                # ott6: Multi-turn fields are carried as real messages, never inside the single-turn context dump.
+                # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+                prompt_ctx = {
+                    k: v for k, v in step_ctx.items()
+                    if k not in ("conversation", "turn_prompt", "conversation_omitted_turns")
+                }
                 inv_user = (
                     f"## Specialist Role `{self.role}` Investigation Context\n"
-                    f"```json\n{json.dumps(step_ctx, ensure_ascii=False, indent=2)}\n```\n\n"
+                    f"```json\n{json.dumps(prompt_ctx, ensure_ascii=False, indent=2)}\n```\n\n"
                     "Use read-only tools (`read_file_range`, `search_codebase`, `inspect_runtime_state`, `check_python_syntax`) "
                     "to inspect real engine files in your scope (`seed_candidate_files_in_your_scope` / `allowed_file_globs`) "
                     "and verify exact symbols/branches before committing! Notice `premounted_hot_source_windows` already contains "
@@ -692,20 +716,45 @@ class ParallelNestedWorkflowRunner:
                     "- Ready to implement: `{\"action\": \"propose_candidate\", \"summary\": \"exact hypothesis & mechanism\", \"inspect_targets\": [{\"file\": \"...\", \"symbol\": \"...\"}]}`"
                     f"{eng_only_note}"
                 )
+                history: Optional[List[Dict[str, str]]] = None
+                user_prompt = inv_user
+                conversation = step_ctx.get("conversation")
+                if isinstance(conversation, list):
+                    # ott6: Multi-turn mode: step 1 sends the full context, later steps send only the new tool result.
+                    # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+                    history = [dict(m) for m in conversation]
+                    turn_prompt = str(step_ctx.get("turn_prompt") or "")
+                    if turn_prompt:
+                        omitted_turns = int(step_ctx.get("conversation_omitted_turns") or 0)
+                        omitted_note = (
+                            f"[{omitted_turns} earliest conversation turns were omitted "
+                            "to fit the context budget.]\n\n"
+                            if omitted_turns
+                            else ""
+                        )
+                        user_prompt = omitted_note + turn_prompt + _MULTI_TURN_STEP_FOOTER
                 obj, dt_s, tps = self._call_llm(
-                    sys_pr, inv_user, temperature=0.25, timeout=120.0, max_tokens=2048, reasoning_effort="low"
+                    sys_pr,
+                    user_prompt,
+                    temperature=0.25,
+                    timeout=investigation_llm_timeout(),
+                    max_tokens=2048,
+                    reasoning_effort="low",
+                    history=history,
                 )
                 last_llm_tps[0] = tps
                 last_think_s[0] = dt_s
                 return obj, {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0}
 
-            investigator = NativeReActInvestigator(_inv_step_runner)
-            inv_budget = InvestigationBudget(
-                soft_steps=int(wf_cfg["inv_soft_steps"]),
-                soft_sec=float(wf_cfg["inv_soft_sec"]),
-                hard_steps=int(wf_cfg["inv_hard_steps"]),
-                hard_sec=float(wf_cfg["inv_hard_sec"]),
+            # ott6: `REDRSI_LLM_MULTI_TURN=1` replays earlier steps as real conversation turns; the default keeps the single-turn prompt.
+            # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+            investigator = NativeReActInvestigator(
+                _inv_step_runner,
+                conversation=ConversationHistory() if multi_turn_enabled() else None,
             )
+            # ott6: `REDRSI_INV_*` env vars may raise the workflow-config budget for slower solver backends.
+            # ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。
+            inv_budget = InvestigationBudget.from_workflow_config(wf_cfg)
             # ott6: tag all ReAct investigation step LLM calls with their phase (留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。)
             set_phase("investigate")
             inv_report = investigator.investigate(
