@@ -49,6 +49,13 @@ from redrsi_serve.measurement import require_complete_measurement
 from redrsi_serve.native_environment import merge_paths, native_environment
 from redrsi_serve.process_ownership import owned_processes, terminate_owned
 from redrsi_serve.profile_trace import export_ascend_traces, hardware_hotspots
+from redrsi_serve.public_accuracy import (
+    GSM8K_MAX_DROP_PCT,
+    GSM8K_MAX_NEW_TOKENS,
+    compare_public_accuracy,
+    evaluate_gsm8k,
+    load_gsm8k_dataset,
+)
 from redrsi_serve.reference_pack import load_pack, save_pack
 from redrsi_serve.runtime.hardware import (
     _ADMIN_KEY,
@@ -86,13 +93,14 @@ class EngineEvaluationMixin:
         return_logprob: bool = False,
         logprob_start_len: Optional[int] = None,
         timeout: float = 120.0,
+        ignore_eos: bool = True,
     ) -> Dict[str, Any]:
         if self.engine_kind == "sglang":
             payload: Dict[str, Any] = {
                 "sampling_params": {
                     "temperature": 0.0,
                     "max_new_tokens": max_new_tokens,
-                    "ignore_eos": True,
+                    "ignore_eos": ignore_eos,
                 },
                 "return_logprob": return_logprob,
             }
@@ -126,7 +134,7 @@ class EngineEvaluationMixin:
             "prompt": input_ids if input_ids is not None else (text or ""),
             "max_tokens": max_new_tokens,
             "temperature": 0.0,
-            "ignore_eos": True,
+            "ignore_eos": ignore_eos,
         }
         if return_logprob:
             oai_payload["logprobs"] = 1
@@ -393,6 +401,140 @@ class EngineEvaluationMixin:
                 self.tol_p95_p_diff = round(max(0.095, cal_p95 * 2.5 + 0.025), 4)
                 self.tol_w_kl = round(max(0.025, cal_kl * 2.5 + 0.010), 4)
         self.reference_pack_sha256 = save_pack(self, self.run_dir / "reference_pack.json")
+
+    def _lock_public_accuracy_reference(self) -> None:
+        """Evaluate the optional public-set baseline once per run.
+
+        This is deliberately separate from the golden reference pack: it is
+        only consulted after a borderline numerical golden-gate failure.
+        """
+        configured = str(getattr(self, "public_accuracy_dataset", "") or "").strip()
+        run_dir = getattr(self, "run_dir", None)
+        if run_dir is None:
+            return
+        ref_path = pathlib.Path(run_dir) / "public_accuracy_reference.json"
+        if not configured and not ref_path.is_file():
+            return
+        if ref_path.is_file():
+            document = json.loads(ref_path.read_text(encoding="utf-8"))
+            meta = document.get("dataset") or {}
+            dataset = load_gsm8k_dataset(
+                meta.get("path") or "", offset=int(meta.get("offset") or 0),
+                limit=int(meta.get("limit") or 0),
+            )
+            if dataset["sha256"] != meta.get("sha256"):
+                raise ValueError("public accuracy reference dataset hash changed")
+            self.public_accuracy_reference = document
+            return
+
+        limit = int(getattr(self, "public_accuracy_limit", 200))
+        max_drop = float(getattr(self, "public_accuracy_max_drop_pct", GSM8K_MAX_DROP_PCT))
+        if limit < 0:
+            raise ValueError("public_accuracy_limit must be >= 0")
+        if max_drop < 0 or max_drop > 100:
+            raise ValueError("public_accuracy_max_drop_pct must be between 0 and 100")
+        dataset = load_gsm8k_dataset(configured, limit=limit)
+        self._flush_cache()
+        started = time.monotonic()
+        concurrency = min(8, max(1, int(getattr(self, "speed_concurrency", 1))))
+        evaluation = evaluate_gsm8k(
+            dataset,
+            lambda prompt: self._infer_one(
+                text=prompt, max_new_tokens=GSM8K_MAX_NEW_TOKENS,
+                timeout=180.0, ignore_eos=False,
+            )["text"],
+            max_new_tokens=GSM8K_MAX_NEW_TOKENS,
+            concurrency=concurrency,
+        )
+        if evaluation["errors"]:
+            raise RuntimeError(
+                f"Public accuracy baseline had {evaluation['errors']} inference errors"
+            )
+        document = {
+            "schema_version": 1,
+            "kind": "public_accuracy_reference",
+            "scope": "public task-accuracy fallback baseline; not the golden numerical screen",
+            "dataset": {
+                "dataset_id": dataset["dataset_id"],
+                "source_commit": dataset["source_commit"],
+                "sha256": dataset["sha256"],
+                "path": dataset["path"],
+                "total_rows": dataset["total_rows"],
+                "offset": dataset["offset"],
+                "limit": dataset["limit"],
+                "selected_count": dataset["selected_count"],
+            },
+            "baseline": evaluation,
+            "max_new_tokens": GSM8K_MAX_NEW_TOKENS,
+            "max_drop_pct": max_drop,
+            "recorded_at": round(time.time(), 3),
+            "elapsed_sec": round(time.monotonic() - started, 3),
+        }
+        tmp = ref_path.with_name(ref_path.name + ".tmp")
+        tmp.write_text(json.dumps(document, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(ref_path)
+        self.public_accuracy_reference = document
+
+    def _run_public_accuracy_fallback(self, golden_reason: str) -> Dict[str, Any]:
+        """Check a borderline golden failure against the frozen public-set baseline."""
+        reference = getattr(self, "public_accuracy_reference", None)
+        if not reference:
+            return {
+                "status": "unavailable", "passed": False,
+                "reason": "public accuracy dataset/reference not configured",
+            }
+        try:
+            meta = reference.get("dataset") or {}
+            dataset = load_gsm8k_dataset(
+                meta.get("path") or "", offset=int(meta.get("offset") or 0),
+                limit=int(meta.get("limit") or 0),
+            )
+            if dataset["sha256"] != meta.get("sha256"):
+                raise ValueError("public accuracy dataset hash changed")
+            self._flush_cache()
+            started = time.monotonic()
+            concurrency = min(8, max(1, int(getattr(self, "speed_concurrency", 1))))
+            candidate = evaluate_gsm8k(
+                dataset,
+                lambda prompt: self._infer_one(
+                    text=prompt, max_new_tokens=GSM8K_MAX_NEW_TOKENS,
+                    timeout=180.0, ignore_eos=False,
+                )["text"],
+                max_new_tokens=GSM8K_MAX_NEW_TOKENS,
+                concurrency=concurrency,
+            )
+            comparison = compare_public_accuracy(
+                reference["baseline"], candidate,
+                max_drop_pct=float(reference.get("max_drop_pct") or GSM8K_MAX_DROP_PCT),
+            )
+            result: Dict[str, Any] = {
+                "status": "passed" if comparison["passed"] else "failed",
+                "passed": bool(comparison["passed"]),
+                "golden_failure": golden_reason,
+                "dataset_id": dataset["dataset_id"],
+                "dataset_sha256": dataset["sha256"],
+                "selected_count": dataset["selected_count"],
+                "baseline": {
+                    "correct": reference["baseline"]["correct"],
+                    "total": reference["baseline"]["total"],
+                    "accuracy": reference["baseline"].get("accuracy"),
+                },
+                "candidate": {
+                    "correct": candidate["correct"],
+                    "total": candidate["total"],
+                    "accuracy": candidate.get("accuracy"),
+                    "errors": candidate["errors"],
+                },
+                "comparison": comparison,
+                "elapsed_sec": round(time.monotonic() - started, 3),
+            }
+            return result
+        except Exception as exc:
+            return {
+                "status": "error", "passed": False,
+                "golden_failure": golden_reason,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
 
     def _flush_cache(self) -> None:
         if self.engine_kind=='vllm' and self._vllm_control_enabled:

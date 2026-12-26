@@ -59,6 +59,40 @@ N_default  = 5 * C_start
 下的 Q；它不负责发压，也不负责自动选择最佳 C。外层容量测试由外部测试工程执行。没有另行
 指定时，默认使用 AIPerf；本仓库不包含 AIPerf 发压程序。
 
+## 2.1 复用已有经验（可选）
+
+经验来源不限于 RedRSI 的跨 campaign 记录：可以是用户在当前会话里直接讲的人工调优经验、
+其他模型/团队的经验、厂商或 CANNBot 知识，也可以是历史 run 的 `stage_report.json`、accepted
+ledger、launch 配置，或 `distilled_scoped_experience.md` / 已批准的经验载体。用户没跑过 RSI 时
+不需要造一个生产文件，直接在会话里说明即可。经验只用于选择起点，不进入本轮内层的
+EvidencePack、SLO 或 gates。
+
+`distilled_scoped_experience.md` 是 `run_outer_audit()` 从单次 run 的 accepted ledger 生成的可选
+Markdown 摘要（主要是 `target_scope` / prerequisite / mechanism / speedup），不是稳定输入协议，
+也没有经过验证的 schema；它通常缺少完整的 launch 值、引擎版本、量化、拓扑、C/SLO，也不代表
+跨 campaign 复现。把它当索引入口，需要时回到 `shared_board.json`、被采纳的配置或向用户确认；
+不要把其中的 `Verified Final Speedup` 当作适用当前模型/工作点的证明。
+
+1. **先核对适用范围**：engine（含版本）、模型、量化、加速器/拓扑、负载、C 和 SLO 是否与
+   本轮一致。同 scenario 下经过复现的经验才可作为高置信依据；跨模型、跨版本或只出现过
+   一次的经验只能作为候选范围或方向，不能声称已经验证适用于当前模型。
+2. **高置信经验可作为 warm-start baseline**：把筛选后的配置通过 `--launch-json` 传入。
+   baseline 可以很高，它只是本轮比较的入口，不要求是原生默认配置；该配置不计作内层的一次
+   ADOPT，`time_to_first_adopt` 从该 baseline 之后开始。需要尽量复现人工配置而不要叠加
+   RedRSI 内置默认优化时，可额外传 `--minimal-baseline`；环境参数用 `--engine-env-json`。
+3. **低置信经验不要直接固化**：跨模型、跨版本或尚未在该模型上验证的经验，只用于分析候选
+   方向和参数范围；在没有当前模型证据前，不要把某个值直接当作 `--launch-json` baseline。
+   如经验只指向某些专家方向，可考虑 `--initial-roles`，但不要把它描述成已证明有效的参数。
+4. **传参前按当前版本校验**：确认候选 key/type 存在于当前引擎的 CLI schema（`--help` /
+   `valid_launch_flags_schema`），不要照搬旧版本 flag。`--launch-json` 是 JSON 对象，直接合并到
+   初始 launch config；不合法或无法识别的 key 可能导致启动失败。与 `--run-spec` 同时使用时，
+   不要另传冲突的 `--speed-*`、`--workload-mode` 或预算参数；如覆盖 admission cap
+   （`max_running_requests` / `max_num_seqs`），须与 `operating_point.admission_per_replica`
+   一致，服务宽度仍须匹配 `expected_serving_width`。
+5. **在启动摘要里写明来源**：是否使用了历史经验、来自哪个 run/载体、适用条件、confidence。
+   明确区分“人工 warm-start baseline”和“RSI 本轮找到的收益”；不要修改 `run_spec.json`、
+   RunSpec、SLO、gates 或 `operating_point`。如果无法确认适用性，就不要预置为 baseline。
+
 ## 3. 生成并校验 JSON
 
 生成符合 RunSpec 1.3 结构的 JSON。最小骨架如下：

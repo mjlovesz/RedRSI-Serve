@@ -226,6 +226,9 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
         shared_prefix_tokens=int(getattr(args, "shared_prefix_tokens", 0)),
         input_len_buckets=str(getattr(args, "input_len_buckets", "")),
         agent_session_spec=str(getattr(args, "agent_session_spec", "") or ""),
+        public_accuracy_dataset=str(getattr(args, "public_accuracy_dataset", "") or ""),
+        public_accuracy_limit=int(getattr(args, "public_accuracy_limit", 200)),
+        public_accuracy_max_drop_pct=float(getattr(args, "public_accuracy_max_drop_pct", 1.0)),
         disable_hot_runtime=cold_only,
         skip_runtime_profiling=is_bare_direct,
         profile_mode=str(getattr(args, "profile_mode", "full_shape") or "full_shape"),
@@ -434,7 +437,10 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
             "reference_pack_sha256": engine.reference_pack_sha256,
             "workload": engine.slo_contract, "baseline_commit": board.base_commit,
             "search_budget_minutes": args.max_minutes,
-            "quality_scope": "fixed-input numerical screening, not end-task qualification",
+            "quality_scope": "fixed-input numerical screening; optional public accuracy fallback on boundary golden failure; not end-task qualification",
+            "public_accuracy_dataset": str(getattr(engine, "public_accuracy_dataset", "") or ""),
+            "public_accuracy_limit": int(getattr(engine, "public_accuracy_limit", 0) or 0),
+            "public_accuracy_max_drop_pct": float(getattr(engine, "public_accuracy_max_drop_pct", 1.0)),
         }, indent=2))
         scheduler.start()
         if args.agent_mode in ("serial", "direct"):
@@ -860,6 +866,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--shared-prefix-tokens", type=int, default=0, help="Construct RAG/Agent shared-prefix workload where 60%%+ requests share a common system prompt prefix")
     p_start.add_argument("--input-len-buckets", default="", help="Comma-separated input token length buckets for heterogeneous online traffic (e.g. '1024,2048,3072,4096')")
     p_start.add_argument("--agent-session-spec", default="", help="Optional multi-turn multimodal agent_session benchmark spec ('multimodal_agent' preset or JSON path) optimizing Agent TTFT P90 with locally cached images")
+    p_start.add_argument("--public-accuracy-dataset", default="", help="Optional local GSM8K test JSONL for public task-accuracy fallback after a borderline golden failure")
+    p_start.add_argument("--public-accuracy-limit", type=int, default=200, help="Number of GSM8K questions used by the optional fallback (0 = full test split)")
+    p_start.add_argument("--public-accuracy-max-drop-pct", type=float, default=1.0, help="Allowed public accuracy drop in percentage points for fallback rescue (default 1.0; coarse non-inferiority check)")
     runtime_mode = p_start.add_mutually_exclusive_group()
     runtime_mode.add_argument("--weight-resident-only", action="store_true", help="Explicitly lock search to weight-resident hot swaps only")
     runtime_mode.add_argument("--force-cold-restart", action="store_true", help="Disable hot updates and restart the engine for every candidate that passes preflight, preserving agent mode")

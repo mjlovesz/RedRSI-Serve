@@ -71,6 +71,7 @@ from redrsi_serve.runtime.hardware import (
     prefer_runtime_cuda_evidence,
 )
 from redrsi_serve.source_control import clone_independent
+from redrsi_serve.public_accuracy import is_boundary_golden_accuracy_failure
 from redrsi_serve.workload_observation import observe_sglang_workers
 
 
@@ -542,19 +543,32 @@ class EngineHotSwapMixin:
             acc_ok, acc_reason, _, _ = self._run_golden_accuracy(
                 record_reference=False, allow_bf16_ulp=self._allows_bf16_ulp(req)
             )
+            golden_acc_reason = acc_reason
+            public_accuracy_fallback: Optional[Dict[str, Any]] = None
             if not acc_ok:
-                _rollback_all(mark_server_dirty=needs_structural_restart)
-                return {
-                    "accepted": False,
-                    "trial_status": "ERROR",
-                    "decision": "ERROR",
-                    "apply_mode": apply_mode,
-                    "unit_test_passed": True,
-                    "byte_exact_passed": False,
-                    "gpu_eval_sec": round(time.monotonic() - t0, 2),
-                    "reject_reason": f"Lossless accuracy gate failed: {acc_reason}",
-                    "eval_telemetry": {"accuracy_check": acc_reason, "rebound_symbols": rebound_syms},
-                }
+                if is_boundary_golden_accuracy_failure(acc_reason):
+                    self._eval_phase("public_accuracy")
+                    public_accuracy_fallback = self._run_public_accuracy_fallback(acc_reason)
+                    if public_accuracy_fallback.get("passed") is True:
+                        acc_reason = (
+                            "golden_boundary_rescued_by_public_accuracy: " + golden_acc_reason
+                        )
+                if acc_reason == golden_acc_reason:
+                    telemetry = {"accuracy_check": golden_acc_reason, "rebound_symbols": rebound_syms}
+                    if public_accuracy_fallback is not None:
+                        telemetry["public_accuracy_fallback"] = public_accuracy_fallback
+                    _rollback_all(mark_server_dirty=needs_structural_restart)
+                    return {
+                        "accepted": False,
+                        "trial_status": "ERROR",
+                        "decision": "ERROR",
+                        "apply_mode": apply_mode,
+                        "unit_test_passed": True,
+                        "byte_exact_passed": False,
+                        "gpu_eval_sec": round(time.monotonic() - t0, 2),
+                        "reject_reason": f"Lossless accuracy gate failed: {golden_acc_reason}",
+                        "eval_telemetry": telemetry,
+                    }
 
             # Step 3B: Untimed JIT Warmup (<1s) whenever source/C++ code was swapped so Triton/CuTe/Inductor
             #          PTX->SASS compilation is NEVER charged against the 2.5s FastProbe window!
@@ -616,6 +630,8 @@ class EngineHotSwapMixin:
                     ),
                     "mem_allocated_gb": mem_gb,
                 }
+                if public_accuracy_fallback is not None:
+                    tel["public_accuracy_fallback"] = public_accuracy_fallback
                 if full_res is not None:
                     tel.update({
                         "full_ms": full_res.get("latency_ms"),

@@ -633,6 +633,7 @@ class EngineWorkspaceMixin:
         self.start_or_restart_server()
         print(f"[RedRSI-Serve {time.strftime('%H:%M:%S')}] [Init 3/5] Locking frozen golden numerical fidelity reference pack...", flush=True)
         self._lock_verified_golden_reference()
+        self._lock_public_accuracy_reference()
         self.refresh_accepted_runtime_launch()
 
         base_ms=base_tok_s=e2e_p50_ms=None
@@ -808,6 +809,7 @@ class EngineWorkspaceMixin:
         self._build_deterministic_inputs()
         self.start_or_restart_server()
         self._lock_verified_golden_reference()
+        self._lock_public_accuracy_reference()
         if saved_probe_ms > 0:
             self.best_probe_ms = saved_probe_ms
         else:
@@ -922,4 +924,3 @@ class EngineWorkspaceMixin:
         if self.decode_host or self.peer_hosts:
             self._sync_rel_paths_to_all_peers(self.run_dir, ["csrc_ext"])
         return True, "ok"
-

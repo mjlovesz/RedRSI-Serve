@@ -13,6 +13,7 @@ This document summarizes third-party attributions and distribution obligations f
 | `redrsi_serve/*` (Control Plane, Multi-Agent Workflows, SJF Scheduler, TUI & Web UI) | Original Python source (`0` mandatory 3rd-party `pip` packages) | **Apache-2.0** | Self-authored; governed by root [`LICENSE`](./LICENSE) & [`NOTICE`](./NOTICE). |
 | `engines/**/*.patch` (Patches for `SGLang`, `vLLM`, `vLLM-Ascend`) | Unified text diffs (`*.patch`) | **Apache-2.0** | Derivative diffs of Apache-2.0 upstream files. Complies with Apache-2.0 §4: (a) [`LICENSE`](./LICENSE) included; (b) modifications marked; (c) upstream Copyright/SPDX headers retained; (d) upstream attributions listed in [`NOTICE`](./NOTICE). |
 | `prefix_stable_chat_template.jinja` | Jinja2 text template | **Apache-2.0** | Adapted from Qwen chat template; attributed in [`NOTICE`](./NOTICE). |
+| `references/public_accuracy/gsm8k_test.jsonl` | GSM8K test split (1,319 questions), from `openai/grade-school-math` at `3101c7d5072418e28b9008a6636bde82a006892c` | **MIT** | License copied to `references/public_accuracy/GSM8K_LICENSE.txt`; see its `README.md` for source/checksum. |
 
 > **What is NOT bundled or distributed in this repository**: No `SGLang`/`vLLM`/`PyTorch` binaries, no `ZeroMQ`/`libzmq` binaries, no NVIDIA `CUDA`/`NCCL` or Huawei `CANN` toolkits, no Linux container base layers, and no pretrained LLM/VLM weights.
 
