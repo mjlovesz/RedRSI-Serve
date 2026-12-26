@@ -70,7 +70,7 @@ from redrsi_serve.runtime.hardware import (
     prefer_runtime_cuda_evidence,
 )
 from redrsi_serve.source_control import clone_independent
-from redrsi_serve.workload_observation import observe_sglang_workers
+from redrsi_serve.workload_observation import observe_worker_logs
 
 
 class EngineEvaluationMixin:
@@ -618,12 +618,18 @@ class EngineEvaluationMixin:
             "client_telemetry":client_info,
             "window_start_ts":started_ts,"window_end_ts":finished_ts,
         }
-        if self.engine_kind=='sglang':
-            try:
-                result['worker_observation']=observe_sglang_workers(getattr(self,'_active_log_paths',[]),started_ts,finished_ts,
-                    single_replica=int(self.launch_cfg.get('dp_size') or 1)==1)
-            except Exception as exc:
-                result['worker_observation']={'status':'unavailable','error':f'{type(exc).__name__}: {exc}'}
+        try:
+            observation = observe_worker_logs(
+                self.engine_kind, getattr(self, "_active_log_paths", []),
+                started_ts, finished_ts,
+                single_replica=int(self.launch_cfg.get("dp_size") or 1) == 1,
+            )
+            if observation is not None:
+                result["worker_observation"] = observation
+        except Exception as exc:
+            result["worker_observation"] = {
+                "status": "unavailable", "error": f"{type(exc).__name__}: {exc}"
+            }
         return result
 
     def _served_model_id(self) -> str:
@@ -657,16 +663,19 @@ class EngineEvaluationMixin:
         if getattr(self, "agent_session_suite", None) is not None:
             self._flush_cache()
             result = self.agent_session_suite.run_full_suite(port=self.port, model_id=self._served_model_id())
-            if self.engine_kind == "sglang":
-                try:
-                    result["worker_observation"] = observe_sglang_workers(
-                        getattr(self, "_active_log_paths", []),
-                        float(result.get("window_start_ts") or time.time()),
-                        float(result.get("window_end_ts") or time.time()),
-                        single_replica=int(self.launch_cfg.get("dp_size") or 1) == 1,
-                    )
-                except Exception as exc:
-                    result["worker_observation"] = {"status": "unavailable", "error": f"{type(exc).__name__}: {exc}"}
+            try:
+                observation = observe_worker_logs(
+                    self.engine_kind, getattr(self, "_active_log_paths", []),
+                    float(result.get("window_start_ts") or time.time()),
+                    float(result.get("window_end_ts") or time.time()),
+                    single_replica=int(self.launch_cfg.get("dp_size") or 1) == 1,
+                )
+                if observation is not None:
+                    result["worker_observation"] = observation
+            except Exception as exc:
+                result["worker_observation"] = {
+                    "status": "unavailable", "error": f"{type(exc).__name__}: {exc}"
+                }
             self.latest_full_workload_observation = result.get("worker_observation")
             self.latest_agent_session_breakdown = dict(result)
             return result
