@@ -346,7 +346,12 @@ const T = {
     judgeReason: "Reason",
     judgeDetail: "Pre-check output",
     judgeAttempt: "repair",
-    judgeCount: "judgements"
+    judgeCount: "judgements",
+    judgeFixDiag: "Repair diagnosis",
+    judgeCandEdits: "Rejected candidate edits",
+    judgeRawSnippet: "Truncated pre-check output (tail 2400 chars)",
+    judgeLlmMsgs: "Internal agent analysis (LLM messages before this termination)",
+    judgeLlmNone: "No LLM messages recorded before this termination."
   },
   zh: {
     hdrTitle: "RedRSI-Serve 实时多智能体观测台",
@@ -460,7 +465,12 @@ const T = {
     judgeReason: "原因",
     judgeDetail: "预检详情",
     judgeAttempt: "修复序号",
-    judgeCount: "判定"
+    judgeCount: "判定",
+    judgeFixDiag: "修复诊断",
+    judgeCandEdits: "未通过的候选改动",
+    judgeRawSnippet: "预检原始输出（末尾 2400 字符片段）",
+    judgeLlmMsgs: "内部 Agent 分析过程（终止前 LLM 消息）",
+    judgeLlmNone: "终止前没有记录到 LLM 消息。"
   }
 };
 
@@ -696,10 +706,43 @@ function renderDecision(dec) {
     const sig = ['rej', 'dead', 'pf'].filter(k => det.signals[k] !== undefined).map(k => `${k}=${det.signals[k]}`).join(' · ');
     if (sig) secs.push(`<div class="turn-meta" style="margin-top:4px;">signals: ${escHtml(sig)}</div>`);
   }
-  if (!isTerm && det.cpu_error) {
-    const att = det.repair_index ? ` · ${escHtml(t.judgeAttempt)} #${Number(det.repair_index)}` : '';
-    secs.push(`<details class="turn-sec" open><summary>${escHtml(t.judgeDetail)} (${Number(det.cpu_error_chars || String(det.cpu_error).length)} chars${att})</summary><pre class="pre-box">${escHtml(det.cpu_error)}</pre></details>`);
-    if (det.note) secs.push(`<div class="turn-meta" style="margin-top:4px;">${escHtml(det.note)}</div>`);
+  if (!isTerm) {
+    if (det.repair_summary) secs.push(`<div class="turn-meta" style="margin-top:4px;">${escHtml(t.judgeFixDiag)}: ${escHtml(det.repair_summary)}</div>`);
+    const blocks = det.candidate_blocks || [];
+    if (blocks.length) {
+      const blkHtml = blocks.map((b, i) => `<div style="margin-top:6px;"><b>#${i + 1}</b> <span style="font-family:monospace;">${escHtml(b.file || '')}${b.symbol ? ' :: ' + escHtml(b.symbol) : ''}</span>
+        <div class="turn-meta" style="margin-top:2px;">search</div><pre class="pre-box">${escHtml(b.search || '(empty)')}</pre>
+        <div class="turn-meta" style="margin-top:2px;">replace</div><pre class="pre-box">${escHtml(b.replace || '(empty)')}</pre></div>`).join('');
+      secs.push(`<details class="turn-sec"><summary>${escHtml(t.judgeCandEdits)} (${blocks.length})</summary>${blkHtml}</details>`);
+    }
+    if (det.cpu_error) {
+      const att = det.repair_index ? ` · ${escHtml(t.judgeAttempt)} #${Number(det.repair_index)}` : '';
+      secs.push(`<details class="turn-sec"><summary>${escHtml(t.judgeRawSnippet)} (${Number(det.cpu_error_chars || String(det.cpu_error).length)} chars${att})</summary><pre class="pre-box">${escHtml(det.cpu_error)}</pre>${det.note ? `<div class="turn-meta" style="margin-top:4px;">${escHtml(det.note)}</div>` : ''}</details>`);
+    }
+  }
+  if (isTerm) {
+    const allTurns = (convDetail && convDetail.turns) || [];
+    const termTsList = ((convDetail && convDetail.decisions) || [])
+      .filter(x => String(x.kind || '') === 'agent_termination')
+      .map(x => Number(x.ts || 0))
+      .sort((a, b) => a - b);
+    const myTs = Number(dec.ts || 0);
+    let prevTs = -Infinity;
+    for (const x of termTsList) { if (x < myTs - 1e-6) prevTs = x; }
+    const windowTurns = allTurns.filter(turn => {
+      const ts = Number(turn.ts || 0);
+      return ts <= myTs + 0.05 && ts > prevTs;
+    });
+    if (windowTurns.length) {
+      const msgsHtml = windowTurns.map(turn => {
+        const msgs = (turn.messages || []).map(m => `<div class="turn-meta" style="margin-top:4px;">[${escHtml(String(m.role || ''))}]</div><pre class="pre-box">${escHtml(String(m.content || ''))}</pre>`).join('');
+        const resp = turn.raw_response ? `<div class="turn-meta" style="margin-top:4px;">[assistant]</div><pre class="pre-box">${escHtml(String(turn.raw_response))}</pre>` : '';
+        return `<div style="margin-top:8px;"><b>Turn ${Number(turn.turn || 0)} · ${escHtml(String(turn.phase || ''))} · ${escHtml(fmtTs(turn.ts))}</b>${msgs}${resp}</div>`;
+      }).join('');
+      secs.push(`<details class="turn-sec"><summary>${escHtml(t.judgeLlmMsgs)} (${windowTurns.length})</summary>${msgsHtml}</details>`);
+    } else {
+      secs.push(`<div class="turn-meta" style="margin-top:4px;">${escHtml(t.judgeLlmNone)}</div>`);
+    }
   }
   if (isTerm && det.source) secs.push(`<div class="turn-meta" style="margin-top:4px; opacity:.75;">source: ${escHtml(det.source)}</div>`);
   return `<div class="turn-card judge-card ${cls}">

@@ -139,7 +139,75 @@ def _termination_decisions(run_dir: pathlib.Path, agent_id: str) -> List[Dict[st
     return decisions
 
 
-def _precheck_decisions(turns: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def _replay_precheck_on_cpu(
+    prev_reply: Dict[str, Any], role: str, engine_dir: pathlib.Path
+) -> Optional[Dict[str, Any]]:
+    """Re-run the read-only ACL/syntax CPU pre-check on an earlier candidate to recover its error.
+
+    History only kept the trailing 2400 chars of the pre-check output (usually the verbatim source
+    dump appended after the real error message). The candidate JSON is still in the conversation,
+    and the engine tree is on disk, so replay the deterministic gate read-only to recover the
+    exact failure text that was sent to the repair prompt.
+    """
+    try:
+        if not engine_dir.is_dir():
+            return None
+        from redrsi_serve.board import FileEdit, PatchRequest
+        from redrsi_serve.governance.sandbox import verify_role_write_acl_and_hygiene
+    except Exception:
+        return None
+    try:
+        edits: List[Any] = []
+        blocks = prev_reply.get("search_replace_blocks") or prev_reply.get("edits") or []
+        if isinstance(blocks, list):
+            for blk in blocks:
+                if not isinstance(blk, dict):
+                    continue
+                fp = str(blk.get("file") or blk.get("file_path") or blk.get("path") or "").strip()
+                sym = str(blk.get("symbol") or blk.get("symbol_name") or "").strip()
+                sc = str(blk.get("search") or blk.get("search_code") or "")
+                rc = str(blk.get("replace") or blk.get("replace_code") or "")
+                if fp and (sc or rc):
+                    edits.append(FileEdit(file_path=fp, symbol_name=sym, search_code=sc, replace_code=rc))
+        if not edits and str(prev_reply.get("file_path") or "").strip():
+            edits.append(FileEdit(
+                file_path=str(prev_reply.get("file_path") or "").strip(),
+                symbol_name=str(prev_reply.get("symbol_name") or "").strip(),
+                search_code=str(prev_reply.get("search_code") or ""),
+                replace_code=str(prev_reply.get("replace_code") or ""),
+            ))
+        launch_updates = prev_reply.get("launch_overrides") or prev_reply.get("launch_updates") or {}
+        env_updates = prev_reply.get("env_overrides") or prev_reply.get("env_updates") or {}
+        if not edits and not launch_updates and not env_updates and not prev_reply.get("cuda_extension"):
+            return None
+        req = PatchRequest(
+            req_id="web-precheck-replay",
+            agent_id="web-replay",
+            role=str(role or "kernel_moe"),
+            target_scope=str(prev_reply.get("target_scope") or ""),
+            hypothesis=str(prev_reply.get("summary") or prev_reply.get("hypothesis") or ""),
+            edits=edits,
+            launch_updates=dict(launch_updates) if isinstance(launch_updates, dict) else {},
+            env_updates=dict(env_updates) if isinstance(env_updates, dict) else {},
+            declared_eval_tier=str(prev_reply.get("eval_mode") or prev_reply.get("declared_eval_tier") or ""),
+        )
+        ok, err, _ = verify_role_write_acl_and_hygiene(
+            req,
+            engine_dir,
+            cli_schema=None,
+            weight_resident_only=False,
+            cold_only_runtime=False,
+        )
+        return {"ok": bool(ok), "error": str(err or "")}
+    except Exception as exc:
+        return {"ok": None, "error": f"replay failed: {type(exc).__name__}: {exc}"}
+
+
+def _precheck_decisions(
+    turns: Iterable[Dict[str, Any]],
+    run_dir: Optional[pathlib.Path] = None,
+    role: str = "",
+) -> List[Dict[str, Any]]:
     turns = list(turns or [])
     decisions: List[Dict[str, Any]] = []
     repair_no = 0
@@ -165,16 +233,38 @@ def _precheck_decisions(turns: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]
             prev_reply = {}
         summary = str(prev_reply.get("summary") or "")
         scope = str(prev_reply.get("target_scope") or "")
+        turn_reply = turn.get("parsed_reply") if isinstance(turn.get("parsed_reply"), dict) else {}
+        replay = None
+        if run_dir is not None:
+            replay = _replay_precheck_on_cpu(prev_reply, role, pathlib.Path(run_dir) / "engine")
+        reason = f"Step 4 CPU 快速预检拦截（第 {repair_no} 次修复前）"
+        exact_error = ""
+        if isinstance(replay, dict):
+            if replay.get("ok") is False and replay.get("error"):
+                exact_error = str(replay["error"]).strip()
+                reason = exact_error
+            elif replay.get("ok") is True:
+                reason = "Step 4 CPU 快速预检拦截：ACL/语法预检回放通过，失败来自后续门禁（duplicate / tier / topology）"
+            elif replay.get("error"):
+                reason = f"Step 4 CPU 快速预检拦截：{replay['error'][:300]}"
+        cand_blocks = []
+        for blk in (prev_reply.get("search_replace_blocks") or prev_reply.get("edits") or []):
+            if isinstance(blk, dict):
+                cand_blocks.append({
+                    "file": str(blk.get("file") or blk.get("file_path") or blk.get("path") or ""),
+                    "symbol": str(blk.get("symbol") or blk.get("symbol_name") or ""),
+                    "search": str(blk.get("search") or blk.get("search_code") or ""),
+                    "replace": str(blk.get("replace") or blk.get("replace_code") or ""),
+                })
         # The pre-check verdict happened immediately before the repair LLM call.
         ts = float(turn.get("ts") or 0.0) - 0.001
-        result_word = "拦截"
         decisions.append({
             "kind": "precheck",
             "decision": "block",
             "ts": round(ts, 3),
             "agent_id": "",
             "role": str(turn.get("role") or prev.get("role") or ""),
-            "reason": f"Step 4 CPU 快速预检{result_word}（第 {repair_no} 次修复前）",
+            "reason": reason,
             "summary": summary,
             "target_scope": scope,
             "details": {
@@ -182,9 +272,14 @@ def _precheck_decisions(turns: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]
                 "repair_index": repair_no,
                 "repair_turn": turn.get("turn"),
                 "eval_mode": str(prev_reply.get("eval_mode") or ""),
+                "exact_error": exact_error,
+                "replay_ok": replay.get("ok") if isinstance(replay, dict) else None,
+                "candidate_blocks": cand_blocks,
                 "cpu_error": detail,
                 "cpu_error_chars": len(detail),
-                "note": "当前历史会话仅保留了预检输出的末尾 2400 字符片段。",
+                "repair_summary": str(turn_reply.get("summary") or ""),
+                "repair_mechanism": str(turn_reply.get("mechanism") or ""),
+                "note": "exact_error 为离线回放 Step 4 CPU 预检得到；cpu_error 为当时给修复轮的末尾 2400 字符片段。",
             },
         })
     return decisions
@@ -198,7 +293,11 @@ def attach_decisions(
         return detail
     try:
         aid = str(agent_id or detail.get("agent_id") or "")
-        decisions = _precheck_decisions(detail.get("turns") or [])
+        decisions = _precheck_decisions(
+            detail.get("turns") or [],
+            pathlib.Path(run_dir),
+            str(detail.get("role") or ""),
+        )
         term = _termination_decisions(pathlib.Path(run_dir), aid)
         decisions.extend(term)
         for d in decisions:
@@ -212,16 +311,27 @@ def attach_decisions(
             d.get("kind") == "agent_termination" for d in decisions
         ):
             ts = float(detail.get("updated_ts") or 0.0)
+            board = _load_json(pathlib.Path(run_dir) / "shared_board.json") or {}
+            b_status = str(board.get("status") or "")
+            stop_reason = str(board.get("stop_reason") or "")
+            if stop_reason or b_status.startswith("stopped"):
+                reason = f"运行停止（{b_status or 'stopped'}: {stop_reason or '停止'}），该会话随之被标记为 aborted"
+            else:
+                reason = "会话被编排器标记为 aborted（终止事件已滚出 board 最近事件窗口）"
             detail["decisions"].append({
                 "kind": "agent_termination",
                 "decision": "terminate",
                 "ts": round(ts, 3),
                 "agent_id": aid,
                 "role": str(detail.get("role") or ""),
-                "reason": "会话被编排器标记为 aborted（终止事件已滚出 board 最近事件窗口）",
+                "reason": reason,
                 "summary": "",
                 "target_scope": "",
-                "details": {"source": "conversation_status"},
+                "details": {
+                    "source": "conversation_status",
+                    "board_status": b_status,
+                    "stop_reason": stop_reason,
+                },
             })
             detail["decisions"].sort(key=lambda x: float(x.get("ts") or 0.0))
     except Exception:
