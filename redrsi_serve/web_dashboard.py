@@ -33,6 +33,10 @@ try:
 except Exception:  # pragma: no cover
     load_conversation = None  # type: ignore[assignment]
     summarize_conversations = None  # type: ignore[assignment]
+try:
+    from redrsi_serve.conversation_decisions import attach_decisions
+except Exception:  # pragma: no cover
+    attach_decisions = None  # type: ignore[assignment]
 
 
 REPORT_BENCHMARKS: List[Dict[str, Any]] = [
@@ -614,7 +618,10 @@ class ObservatoryStateCollector:
                 fp = (base / aid / f"round_{rn:03d}" / "analyze_conversation.json").resolve()
                 if base not in fp.parents or not fp.is_file():
                     return {"error": "conversation not found"}
-                return json.loads(fp.read_text(encoding="utf-8"))
+                data = json.loads(fp.read_text(encoding="utf-8"))
+                if attach_decisions is not None:
+                    return attach_decisions(data, rd, aid)
+                return data
             except Exception as exc:
                 return {"error": f"failed to read conversation: {exc}"}
         meta = src.get("meta") or {}
