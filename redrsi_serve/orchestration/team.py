@@ -480,6 +480,17 @@ class AgentTeamManager:
                 }
             self.workers.pop(target_id, None)
         w.stop()
+        try:
+            from redrsi_serve.conversation_decisions import record_agent_termination
+            record_agent_termination(
+                self.board.run_dir,
+                target_id,
+                int(getattr(w.workflow_runner, "round_num", 0) or 0),
+                role=w.role,
+                reason=reason,
+            )
+        except Exception:
+            pass
         self.board.record_fleet_event("remove", target_id, w.role, reason=reason)
         return {"ok": True, "removed_agent_id": target_id, "role": w.role, "active_team_size": len(self.workers)}
 

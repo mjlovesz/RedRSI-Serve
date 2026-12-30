@@ -158,6 +158,7 @@
   .tag-pred-block { background: rgba(239,68,68,0.25); color: #fca5a5; }
   .tag-pred-pass { background: rgba(16,185,129,0.22); color: #6ee7b7; }
   .judge-reason { margin-top: 6px; padding: 8px 10px; border-radius: 8px; background: rgba(0,0,0,0.22); font-size: 12.5px; color: #f8fafc; white-space: pre-wrap; word-break: break-word; }
+  .judge-replay { margin-top: 6px; padding: 6px 10px; border-radius: 8px; background: rgba(59,130,246,0.12); border: 1px dashed rgba(59,130,246,0.45); font-size: 12px; color: #bfdbfe; white-space: pre-wrap; word-break: break-word; }
 </style>
 </head>
 <body>
@@ -351,7 +352,8 @@ const T = {
     judgeCandEdits: "Rejected candidate edits",
     judgeRawSnippet: "Truncated pre-check output (tail 2400 chars)",
     judgeLlmMsgs: "Internal agent analysis (LLM messages before this termination)",
-    judgeLlmNone: "No LLM messages recorded before this termination."
+    judgeLlmNone: "No LLM messages recorded before this termination.",
+    judgeReplayLabel: "Current-env replay diagnostic (not the historical error)"
   },
   zh: {
     hdrTitle: "RedRSI-Serve 实时多智能体观测台",
@@ -470,7 +472,8 @@ const T = {
     judgeCandEdits: "未通过的候选改动",
     judgeRawSnippet: "预检原始输出（末尾 2400 字符片段）",
     judgeLlmMsgs: "内部 Agent 分析过程（终止前 LLM 消息）",
-    judgeLlmNone: "终止前没有记录到 LLM 消息。"
+    judgeLlmNone: "终止前没有记录到 LLM 消息。",
+    judgeReplayLabel: "当前环境回放诊断（非历史原报错，仅供参考）"
   }
 };
 
@@ -707,6 +710,11 @@ function renderDecision(dec) {
     if (sig) secs.push(`<div class="turn-meta" style="margin-top:4px;">signals: ${escHtml(sig)}</div>`);
   }
   if (!isTerm) {
+    const replay = det.current_env_replay;
+    if (replay && typeof replay === 'object') {
+      const rtxt = replay.ok === false ? (replay.error || 'blocked') : (replay.ok === true ? 'ACL/syntax gate passed (cannot infer historical failure stage)' : (replay.error || 'unavailable'));
+      secs.push(`<div class="judge-replay">${escHtml(t.judgeReplayLabel)}: ${escHtml(rtxt)}${replay.note ? ' — ' + escHtml(replay.note) : ''}</div>`);
+    }
     if (det.repair_summary) secs.push(`<div class="turn-meta" style="margin-top:4px;">${escHtml(t.judgeFixDiag)}: ${escHtml(det.repair_summary)}</div>`);
     const blocks = det.candidate_blocks || [];
     if (blocks.length) {

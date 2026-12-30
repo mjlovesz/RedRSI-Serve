@@ -27,6 +27,7 @@ from redrsi_serve.analyze_conversation import (
 )
 from redrsi_serve.ast_digest import build_target_digest
 from redrsi_serve.cannbot_reference import compact_cannbot_reference_context, retrieve_cannbot_references
+from redrsi_serve.conversation_decisions import record_precheck_decision
 from redrsi_serve.board import (
     FROZEN_CORE_PATTERNS,
     HOT_RESIDENT_KEY_NAMES,
@@ -1031,7 +1032,25 @@ class ParallelNestedWorkflowRunner:
                     )
                     return
 
+                _precheck_t0 = time.monotonic()
                 ok_cpu, cpu_err = self._validate_candidate_on_cpu(req, ortho_info)
+                try:
+                    record_precheck_decision(
+                        r_dir,
+                        ok=ok_cpu,
+                        cpu_err="" if ok_cpu else cpu_err,
+                        summary=str(imp_out.get("summary") or "") if isinstance(imp_out, dict) else "",
+                        target_scope=str(getattr(req, "target_scope", "") or ""),
+                        hypothesis=str(getattr(req, "hypothesis", "") or ""),
+                        eval_mode=str(getattr(req, "declared_eval_tier", "") or ""),
+                        repair_index=repair_idx,
+                        elapsed_s=time.monotonic() - _precheck_t0,
+                        source_commit=str(snap.get("current_commit") or ""),
+                        engine_internal_only=bool(self.board.engine_internal_only),
+                        weight_resident_only=bool(self.board.weight_resident_only),
+                    )
+                except Exception:
+                    pass
                 if ok_cpu:
                     break
                 if self.evolver is not None:
