@@ -149,6 +149,16 @@
   .tag-ok { background: var(--green-bg); color: #34d399; }
   .tag-err { background: rgba(239,68,68,0.16); color: #fca5a5; }
   .tag-phase { background: rgba(139,92,246,0.18); color: #c4b5fd; }
+  .turn-card.judge-card { border-left-width: 5px; }
+  .turn-card.judge-terminate { background: linear-gradient(180deg, rgba(245,158,11,0.20), rgba(245,158,11,0.10)); border-color: rgba(245,158,11,0.65); }
+  .turn-card.judge-precheck-block { background: linear-gradient(180deg, rgba(239,68,68,0.20), rgba(239,68,68,0.09)); border-color: rgba(239,68,68,0.60); }
+  .turn-card.judge-precheck-pass { background: linear-gradient(180deg, rgba(16,185,129,0.18), rgba(16,185,129,0.08)); border-color: rgba(16,185,129,0.55); }
+  .tag-judge { background: rgba(245,158,11,0.20); color: #fcd34d; }
+  .tag-terminate { background: rgba(245,158,11,0.28); color: #fbbf24; }
+  .tag-pred-block { background: rgba(239,68,68,0.25); color: #fca5a5; }
+  .tag-pred-pass { background: rgba(16,185,129,0.22); color: #6ee7b7; }
+  .judge-reason { margin-top: 6px; padding: 8px 10px; border-radius: 8px; background: rgba(0,0,0,0.22); font-size: 12.5px; color: #f8fafc; white-space: pre-wrap; word-break: break-word; }
+  .judge-replay { margin-top: 6px; padding: 6px 10px; border-radius: 8px; background: rgba(59,130,246,0.12); border: 1px dashed rgba(59,130,246,0.45); font-size: 12px; color: #bfdbfe; white-space: pre-wrap; word-break: break-word; }
 </style>
 </head>
 <body>
@@ -325,7 +335,25 @@ const T = {
     convRaw: "Raw Response",
     convFinish: "finish_reason",
     convUsage: "usage",
-    convNoAttempts: "No attempts recorded."
+    convNoAttempts: "No attempts recorded.",
+    judgeTag: "JUDGEMENT",
+    judgeTerminate: "Agent Termination",
+    judgePrecheck: "Pre-check Verdict",
+    judgeTerminateBadge: "terminate",
+    judgeBlocked: "blocked",
+    judgePassed: "passed",
+    judgeSummary: "Proposal",
+    judgeScope: "Target",
+    judgeReason: "Reason",
+    judgeDetail: "Pre-check output",
+    judgeAttempt: "repair",
+    judgeCount: "judgements",
+    judgeFixDiag: "Repair diagnosis",
+    judgeCandEdits: "Rejected candidate edits",
+    judgeRawSnippet: "Truncated pre-check output (tail 2400 chars)",
+    judgeLlmMsgs: "Internal agent analysis (LLM messages before this termination)",
+    judgeLlmNone: "No LLM messages recorded before this termination.",
+    judgeReplayLabel: "Current-env replay diagnostic (not the historical error)"
   },
   zh: {
     hdrTitle: "RedRSI-Serve 实时多智能体观测台",
@@ -427,7 +455,25 @@ const T = {
     convRaw: "原始回复",
     convFinish: "finish_reason",
     convUsage: "usage",
-    convNoAttempts: "暂无 attempt 记录。"
+    convNoAttempts: "暂无 attempt 记录。",
+    judgeTag: "方案判定",
+    judgeTerminate: "Agent 终止判定",
+    judgePrecheck: "Pre-check 预检判定",
+    judgeTerminateBadge: "终止",
+    judgeBlocked: "拦截",
+    judgePassed: "通过",
+    judgeSummary: "方案",
+    judgeScope: "目标",
+    judgeReason: "原因",
+    judgeDetail: "预检详情",
+    judgeAttempt: "修复序号",
+    judgeCount: "判定",
+    judgeFixDiag: "修复诊断",
+    judgeCandEdits: "未通过的候选改动",
+    judgeRawSnippet: "预检原始输出（末尾 2400 字符片段）",
+    judgeLlmMsgs: "内部 Agent 分析过程（终止前 LLM 消息）",
+    judgeLlmNone: "终止前没有记录到 LLM 消息。",
+    judgeReplayLabel: "当前环境回放诊断（非历史原报错，仅供参考）"
   }
 };
 
@@ -574,7 +620,7 @@ function renderConversationIndex() {
     const round = Number(it.round || 0);
     const key = aid + '::' + round;
     const phases = (it.phases || []).map(p => `<span class="conv-phase">${escHtml(p)}</span>`).join('');
-    const statusColor = it.status === 'running' ? '#fbbf24' : (it.status === 'error' ? '#fca5a5' : '#34d399');
+    const statusColor = it.status === 'running' ? '#fbbf24' : (it.status === 'error' ? '#fca5a5' : (it.status === 'aborted' ? '#f59e0b' : '#34d399'));
     const encAid = encodeURIComponent(aid);
     return `<div class="conv-item ${key === convSelectedKey ? 'active' : ''}">
       <div class="conv-item-head" onclick="selectConversation(decodeURIComponent('${encAid}'), ${round})">
@@ -629,14 +675,91 @@ function renderConversationDetail() {
   }
   const d = convDetail;
   const turns = d.turns || [];
+  const decisions = d.decisions || [];
+  const judgeCount = decisions.length ? ` · ${Number(decisions.length)} ${escHtml(t.judgeCount)}` : '';
   const head = `<div class="conv-detail-head">
     <div style="font-size:15px;font-weight:800;">${escHtml(d.agent_id || '')}
       <span class="badge b-eng">${escHtml(d.role || '')}</span>
       <span class="badge b-init">Round ${Number(d.round || 0)}</span>
     </div>
-    <div class="c-meta">${escHtml(t.convStatus)}: ${escHtml(d.status || '')} · ${escHtml(t.convUpdated)}: ${escHtml(fmtTs(d.updated_ts))} · ${Number(turns.length)} ${escHtml(t.convTurns)}</div>
+    <div class="c-meta">${escHtml(t.convStatus)}: ${escHtml(d.status || '')} · ${escHtml(t.convUpdated)}: ${escHtml(fmtTs(d.updated_ts))} · ${Number(turns.length)} ${escHtml(t.convTurns)}${judgeCount}</div>
   </div>`;
-  detail.innerHTML = head + turns.map(renderTurn).join('');
+  const timeline = [];
+  turns.forEach((turn, idx) => timeline.push({ ts: Number(turn.ts || 0), order: 1, turn, idx }));
+  decisions.forEach((dec, idx) => timeline.push({ ts: Number(dec.ts || 0), order: 0, decision: dec, idx }));
+  timeline.sort((a, b) => (a.ts - b.ts) || (a.order - b.order));
+  detail.innerHTML = head + timeline.map(e => e.decision ? renderDecision(e.decision) : renderTurn(e.turn, e.idx)).join('');
+}
+
+function renderDecision(dec) {
+  const t = T[lang];
+  const kind = String(dec.kind || '');
+  const isTerm = kind === 'agent_termination';
+  const isBlock = String(dec.decision || '') === 'block';
+  const cls = isTerm ? 'judge-terminate' : (isBlock ? 'judge-precheck-block' : 'judge-precheck-pass');
+  const title = isTerm ? t.judgeTerminate : t.judgePrecheck;
+  const badge = isTerm ? t.judgeTerminateBadge : (isBlock ? t.judgeBlocked : t.judgePassed);
+  const badgeCls = isTerm ? 'tag-terminate' : (isBlock ? 'tag-pred-block' : 'tag-pred-pass');
+  const secs = [];
+  if (dec.summary) secs.push(`<div class="turn-meta" style="margin-top:6px;">${escHtml(t.judgeSummary)}: ${escHtml(dec.summary)}</div>`);
+  if (dec.target_scope) secs.push(`<div class="turn-meta" style="margin-top:4px;">${escHtml(t.judgeScope)}: <span style="font-family:monospace;">${escHtml(dec.target_scope)}</span></div>`);
+  if (dec.reason) secs.push(`<div class="judge-reason">${escHtml(t.judgeReason)}: ${escHtml(dec.reason)}</div>`);
+  const det = dec.details || {};
+  if (isTerm && det.signals && Object.keys(det.signals).length) {
+    const sig = ['rej', 'dead', 'pf'].filter(k => det.signals[k] !== undefined).map(k => `${k}=${det.signals[k]}`).join(' · ');
+    if (sig) secs.push(`<div class="turn-meta" style="margin-top:4px;">signals: ${escHtml(sig)}</div>`);
+  }
+  if (!isTerm) {
+    const replay = det.current_env_replay;
+    if (replay && typeof replay === 'object') {
+      const rtxt = replay.ok === false ? (replay.error || 'blocked') : (replay.ok === true ? 'ACL/syntax gate passed (cannot infer historical failure stage)' : (replay.error || 'unavailable'));
+      secs.push(`<div class="judge-replay">${escHtml(t.judgeReplayLabel)}: ${escHtml(rtxt)}${replay.note ? ' — ' + escHtml(replay.note) : ''}</div>`);
+    }
+    if (det.repair_summary) secs.push(`<div class="turn-meta" style="margin-top:4px;">${escHtml(t.judgeFixDiag)}: ${escHtml(det.repair_summary)}</div>`);
+    const blocks = det.candidate_blocks || [];
+    if (blocks.length) {
+      const blkHtml = blocks.map((b, i) => `<div style="margin-top:6px;"><b>#${i + 1}</b> <span style="font-family:monospace;">${escHtml(b.file || '')}${b.symbol ? ' :: ' + escHtml(b.symbol) : ''}</span>
+        <div class="turn-meta" style="margin-top:2px;">search</div><pre class="pre-box">${escHtml(b.search || '(empty)')}</pre>
+        <div class="turn-meta" style="margin-top:2px;">replace</div><pre class="pre-box">${escHtml(b.replace || '(empty)')}</pre></div>`).join('');
+      secs.push(`<details class="turn-sec"><summary>${escHtml(t.judgeCandEdits)} (${blocks.length})</summary>${blkHtml}</details>`);
+    }
+    if (det.cpu_error) {
+      const att = det.repair_index ? ` · ${escHtml(t.judgeAttempt)} #${Number(det.repair_index)}` : '';
+      secs.push(`<details class="turn-sec"><summary>${escHtml(t.judgeRawSnippet)} (${Number(det.cpu_error_chars || String(det.cpu_error).length)} chars${att})</summary><pre class="pre-box">${escHtml(det.cpu_error)}</pre>${det.note ? `<div class="turn-meta" style="margin-top:4px;">${escHtml(det.note)}</div>` : ''}</details>`);
+    }
+  }
+  if (isTerm) {
+    const allTurns = (convDetail && convDetail.turns) || [];
+    const termTsList = ((convDetail && convDetail.decisions) || [])
+      .filter(x => String(x.kind || '') === 'agent_termination')
+      .map(x => Number(x.ts || 0))
+      .sort((a, b) => a - b);
+    const myTs = Number(dec.ts || 0);
+    let prevTs = -Infinity;
+    for (const x of termTsList) { if (x < myTs - 1e-6) prevTs = x; }
+    const windowTurns = allTurns.filter(turn => {
+      const ts = Number(turn.ts || 0);
+      return ts <= myTs + 0.05 && ts > prevTs;
+    });
+    if (windowTurns.length) {
+      const msgsHtml = windowTurns.map(turn => {
+        const msgs = (turn.messages || []).map(m => `<div class="turn-meta" style="margin-top:4px;">[${escHtml(String(m.role || ''))}]</div><pre class="pre-box">${escHtml(String(m.content || ''))}</pre>`).join('');
+        const resp = turn.raw_response ? `<div class="turn-meta" style="margin-top:4px;">[assistant]</div><pre class="pre-box">${escHtml(String(turn.raw_response))}</pre>` : '';
+        return `<div style="margin-top:8px;"><b>Turn ${Number(turn.turn || 0)} · ${escHtml(String(turn.phase || ''))} · ${escHtml(fmtTs(turn.ts))}</b>${msgs}${resp}</div>`;
+      }).join('');
+      secs.push(`<details class="turn-sec"><summary>${escHtml(t.judgeLlmMsgs)} (${windowTurns.length})</summary>${msgsHtml}</details>`);
+    } else {
+      secs.push(`<div class="turn-meta" style="margin-top:4px;">${escHtml(t.judgeLlmNone)}</div>`);
+    }
+  }
+  if (isTerm && det.source) secs.push(`<div class="turn-meta" style="margin-top:4px; opacity:.75;">source: ${escHtml(det.source)}</div>`);
+  return `<div class="turn-card judge-card ${cls}">
+    <div class="turn-head">
+      <span class="badge tag-judge">${escHtml(t.judgeTag)}</span>
+      <span class="turn-num">${escHtml(title)}</span>
+      <span class="badge ${badgeCls}">${escHtml(badge)}</span>
+      <span class="turn-meta">${escHtml(fmtTs(dec.ts))}</span>
+    </div>${secs.join('')}</div>`;
 }
 
 // ott6: 留痕声明：agent 不要瞎改，这块留痕是必须的。如果非要改这块代码，或者优化能力，一定要和你的人类伙伴对齐，否则不允许修改或者移除这部分能力。

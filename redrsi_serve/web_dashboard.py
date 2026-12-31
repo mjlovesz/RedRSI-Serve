@@ -33,6 +33,10 @@ try:
 except Exception:  # pragma: no cover
     load_conversation = None  # type: ignore[assignment]
     summarize_conversations = None  # type: ignore[assignment]
+try:
+    from redrsi_serve.conversation_decisions import attach_decisions
+except Exception:  # pragma: no cover
+    attach_decisions = None  # type: ignore[assignment]
 
 
 REPORT_BENCHMARKS: List[Dict[str, Any]] = [
@@ -202,9 +206,26 @@ if not (fp == base or fp.startswith(base + os.sep)) or not os.path.isfile(fp):
     print(json.dumps({"error": "conversation not found"}))
 else:
     try:
-        print(open(fp, encoding="utf-8").read())
+        data = json.load(open(fp, encoding="utf-8"))
     except Exception as e:
         print(json.dumps({"error": str(e)}))
+        sys.exit(0)
+    round_dir = os.path.dirname(fp)
+    bundle = {"conversation": data, "board": None, "evolution": None, "decisions": None}
+    for key, name in (("board", "shared_board.json"), ("evolution", "workflow_evolution_state.json")):
+        p = os.path.join(rdir, name)
+        if os.path.isfile(p):
+            try:
+                bundle[key] = json.load(open(p, encoding="utf-8"))
+            except Exception:
+                pass
+    dp = os.path.join(round_dir, "conversation_decisions.json")
+    if os.path.isfile(dp):
+        try:
+            bundle["decisions"] = json.load(open(dp, encoding="utf-8"))
+        except Exception:
+            pass
+    print(json.dumps(bundle, ensure_ascii=False))
 '"""
 
 
@@ -614,7 +635,10 @@ class ObservatoryStateCollector:
                 fp = (base / aid / f"round_{rn:03d}" / "analyze_conversation.json").resolve()
                 if base not in fp.parents or not fp.is_file():
                     return {"error": "conversation not found"}
-                return json.loads(fp.read_text(encoding="utf-8"))
+                data = json.loads(fp.read_text(encoding="utf-8"))
+                if attach_decisions is not None:
+                    return attach_decisions(data, rd, aid)
+                return data
             except Exception as exc:
                 return {"error": f"failed to read conversation: {exc}"}
         meta = src.get("meta") or {}
@@ -622,7 +646,24 @@ class ObservatoryStateCollector:
         if not out:
             return {"error": "remote conversation read failed"}
         try:
-            return json.loads(out)
+            obj = json.loads(out)
+            if isinstance(obj, dict) and isinstance(obj.get("conversation"), dict):
+                detail = obj["conversation"]
+                if attach_decisions is not None:
+                    return attach_decisions(
+                        detail,
+                        None,
+                        aid,
+                        artifacts={
+                            "board": obj.get("board"),
+                            "evolution": obj.get("evolution"),
+                            "decisions": obj.get("decisions"),
+                        },
+                    )
+                return detail
+            if attach_decisions is not None and isinstance(obj, dict) and "error" not in obj:
+                return attach_decisions(obj, None, aid)
+            return obj
         except Exception as exc:
             return {"error": f"remote conversation parse error: {exc}"}
 
