@@ -98,6 +98,12 @@ class SharedOptimizationBoard:
         self.accepted_ledger: List[AttemptRecord] = []
         self.rejected_ledger: List[AttemptRecord] = []
         self._seen_fingerprints: Dict[str, str] = {}
+        # Priority statistics need the unbounded append-only history.  The
+        # public ledgers above are intentionally kept small for prompts/UI.
+        self.priority_attempt_history: List[AttemptRecord] = []
+        self.priority_history_complete: bool = True
+        self.restored_service_costs: Dict[str, float] = {}
+        self.restored_service_cost_samples: Dict[str, int] = {}
 
         # 红藤 3.0 frozen RunSpec + derived OperatingPoint, and split outcome ledgers.
         self.run_spec: Optional[Dict[str, Any]] = None
@@ -167,6 +173,16 @@ class SharedOptimizationBoard:
             self.runtime_context = dict(d.get("runtime_context") or {})
             self.consecutive_gpu_no_gain = int(d.get("consecutive_gpu_no_gain") or 0)
             self.gpu_lock_live["gpu_busy_total_s"] = float((d.get("gpu_lock") or {}).get("gpu_busy_total_s") or 0.0)
+            previous_scheduler = (d.get("gpu_lock") or {}).get("scheduler") or {}
+            if isinstance(previous_scheduler, dict):
+                self.restored_service_costs = {
+                    str(k): v for k, v in (previous_scheduler.get("observed_service_sec") or {}).items()
+                    if isinstance(v, (int, float)) and not isinstance(v, bool)
+                }
+                self.restored_service_cost_samples = {
+                    str(k): int(v) for k, v in (previous_scheduler.get("observed_service_sample_n") or {}).items()
+                    if isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                }
             self.accepted_ledger = [AttemptRecord(**a) for a in (d.get("accepted_ledger") or [])]
             self.rejected_ledger = [AttemptRecord(**r) for r in (d.get("rejected_recent") or [])]
             all_seqs = [x.seq_id for x in self.accepted_ledger + self.rejected_ledger]
@@ -194,6 +210,19 @@ class SharedOptimizationBoard:
                 self._seen_fingerprints[item.fingerprint] = f"pending diagnosis in #{item.seq_id}"
             for item in self.isolated_ledger + self.invalid_ledger + self.reserve_ledger:
                 self._seq = max(self._seq, item.seq_id)
+            # Older shadow builds put PriorityRecord into eval_telemetry.  Scrub
+            # it from restored in-memory ledgers so it cannot re-enter prompts.
+            for ledger in (self.accepted_ledger, self.rejected_ledger, self.reserve_ledger,
+                           self.invalid_ledger, self.isolated_ledger):
+                for record in ledger:
+                    telemetry = record.eval_telemetry
+                    if not isinstance(telemetry, dict):
+                        continue
+                    telemetry.pop("priority_record", None)
+                    trial_record = telemetry.get("trial_record")
+                    if isinstance(trial_record, dict):
+                        trial_record.pop("priority_record", None)
+            self._restore_priority_attempt_history()
             self.error_count = int(d.get("error_count") or 0)
             self.drift_pct_record = list(d.get("drift_pct_record") or [])
             self.drift_alarm = bool(d.get("drift_alarm"))
@@ -202,6 +231,53 @@ class SharedOptimizationBoard:
             self._drift_backstop_counter = int(d.get("drift_backstop_counter") or 0)
             self._persist_unlocked()
             return self.baseline_tok_s > 0
+
+    def _restore_priority_attempt_history(self) -> None:
+        """Rebuild the complete priority sample from the append-only journal.
+
+        shared_board.json keeps only recent display windows, so using it for
+        probability estimates would change scores after every restart.  Read
+        every attempt record instead, deduplicated by seq_id.  If the journal is
+        missing or malformed, mark the history incomplete rather than silently
+        mixing a partial window with calibration data.
+        """
+        fallback = {}
+        for name in ("accepted_ledger", "rejected_ledger", "reserve_ledger",
+                     "invalid_ledger", "isolated_ledger"):
+            for record in getattr(self, name, []) or []:
+                fallback[record.seq_id] = record
+        path = self.run_dir / "attempts.jsonl"
+        if not path.is_file():
+            self.priority_attempt_history = [fallback[k] for k in sorted(fallback)]
+            self.priority_history_complete = not bool(fallback)
+            return
+        seen = {}
+        complete = True
+        try:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                    payload = row.get("attempt") if isinstance(row, dict) else None
+                    if not isinstance(payload, dict):
+                        complete = False
+                        continue
+                    record = AttemptRecord(**payload)
+                except (ValueError, TypeError):
+                    complete = False
+                    continue
+                seen[record.seq_id] = record
+        except OSError:
+            complete = False
+        for seq_id, record in fallback.items():
+            if seq_id not in seen:
+                complete = False
+                seen[seq_id] = record
+        self.priority_attempt_history = [seen[k] for k in sorted(seen)]
+        self.priority_history_complete = complete
+        if seen:
+            self._seq = max(self._seq, max(seen))
 
     def set_environment_metadata(
         self,
@@ -734,6 +810,7 @@ class SharedOptimizationBoard:
             # Preserve every outcome, including failures beyond the TUI's last-30 window.
             with (self.run_dir / "attempts.jsonl").open("a", encoding="utf-8") as journal:
                 journal.write(json.dumps({"attempt": dataclasses.asdict(rec), "request": dataclasses.asdict(req)}, ensure_ascii=False) + "\n")
+            self.priority_attempt_history.append(rec)
             self._append_trial_record_unlocked(rec, trial_record or tel_dict.get("trial_record"))
 
             self._evaluate_stopping_unlocked()
@@ -807,6 +884,7 @@ class SharedOptimizationBoard:
                 )
             with (self.run_dir / "attempts.jsonl").open("a", encoding="utf-8") as journal:
                 journal.write(json.dumps({"attempt": dataclasses.asdict(rec), "request": dataclasses.asdict(req)}, ensure_ascii=False) + "\n")
+            self.priority_attempt_history.append(rec)
             self._append_trial_record_unlocked(rec, tel_dict.get("trial_record"))
             self._persist_unlocked()
             return rec

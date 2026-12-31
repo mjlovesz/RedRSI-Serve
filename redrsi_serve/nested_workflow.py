@@ -992,11 +992,33 @@ class ParallelNestedWorkflowRunner:
             repair_idx = 0
             req: Optional[PatchRequest] = None
             fleet_notes: List[str] = []
+            root_proposal_id = ""
+            previous_proposal_id = ""
+            previous_target_scope = ""
+            lineage_repair_count = 0
 
             while True:
                 if stop_ev.is_set():
                     return
                 req, f_notes = self._parse_proposal_to_patch_request(imp_out)
+                req.proposal_id = req.req_id
+                same_repair_target = bool(repair_idx) and req.target_scope == previous_target_scope
+                if repair_idx and same_repair_target:
+                    req.root_proposal_id = root_proposal_id or req.req_id
+                    req.parent_proposal_id = previous_proposal_id
+                    req.origin = "engineering_repair"
+                    lineage_repair_count += 1
+                    req.repair_count = lineage_repair_count
+                else:
+                    # A first proposal or a repair that changed its target starts
+                    # a new lineage.  A changed objective is never inherited.
+                    root_proposal_id = req.req_id
+                    req.root_proposal_id = req.req_id
+                    req.origin = "new"
+                    lineage_repair_count = 0
+                    req.repair_count = 0
+                previous_proposal_id = req.req_id
+                previous_target_scope = req.target_scope
                 if f_notes:
                     fleet_notes.extend(f_notes)
                 if not req.all_edits() and not any((req.launch_updates, req.env_updates, req.prefill_launch_updates,
@@ -1092,6 +1114,11 @@ class ParallelNestedWorkflowRunner:
                 "implement": imp_out,
                 "patch_request": {
                     "req_id": req.req_id,
+                    "proposal_id": req.proposal_id,
+                    "root_proposal_id": req.root_proposal_id,
+                    "parent_proposal_id": req.parent_proposal_id,
+                    "origin": req.origin,
+                    "repair_count": req.repair_count,
                     "target_scope": req.target_scope,
                     "hypothesis": req.hypothesis,
                     "eval_mode": req.declared_eval_tier,

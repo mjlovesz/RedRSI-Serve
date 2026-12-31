@@ -50,6 +50,13 @@ class PatchRequest:
     recapture_decode_graph: Optional[bool] = None
     declared_eval_tier: str = ""  # Agent-declared at submission: "hot_fast" | "hot_graph" | "cold_restart"
     resolved_eval_tier: str = ""  # Engine-verified deterministic tier locked on CPU before ReadyQ
+    # Program-assigned candidate lineage (design §4.4.9).  Empty on legacy /
+    # direct-goal trivially constructed requests; never supplied by the Agent.
+    proposal_id: str = ""
+    root_proposal_id: str = ""
+    parent_proposal_id: str = ""
+    origin: str = "new"
+    repair_count: int = 0
     created_ts: float = field(default_factory=time.time)
 
     def all_edits(self) -> List[FileEdit]:
@@ -129,4 +136,3 @@ class AttemptRecord:
     status: str = ""
     decision: str = ""
     trial_id: str = ""
-

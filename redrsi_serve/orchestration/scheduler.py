@@ -57,11 +57,16 @@ class CentralGPUScheduler:
         board: SharedOptimizationBoard,
         min_gain_pct: float = 0.35,
         evolver: Optional[Any] = None,
+        priority_mode: str = "off",
     ) -> None:
         self.engine = engine
         self.board = board
         self.min_gain_pct = min_gain_pct
         self.evolver = evolver
+        from redrsi_serve.candidate_priority import PRIORITY_MODES
+        if priority_mode not in PRIORITY_MODES:
+            raise ValueError(f"Unknown candidate priority mode: {priority_mode!r}")
+        self.priority_mode = priority_mode
         self.team_mgr_ref: Optional[Any] = None
         from redrsi_serve.launch_preflight import NativeLaunchPreflight
         self._native_preflight = NativeLaunchPreflight(engine, board)
@@ -88,11 +93,25 @@ class CentralGPUScheduler:
         self.profile_no_gain_streak = 4
         self._profile_retry_after = 0.0
         self._service_costs = {}
+        self._service_cost_samples = {}
+        restored_costs = getattr(board, "restored_service_costs", None) or {}
+        if isinstance(restored_costs, dict):
+            for key, value in restored_costs.items():
+                number = float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+                if number is not None and number > 0:
+                    self._service_costs[str(key)] = number
+        restored_cost_samples = getattr(board, "restored_service_cost_samples", None) or {}
+        if isinstance(restored_cost_samples, dict):
+            for key, value in restored_cost_samples.items():
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    self._service_cost_samples[str(key)] = value
         self._last_dispatch_finished = time.monotonic()
         self._scheduler_error = ''
+        self._priority_shadow_error = ''
         self._journal_lock = threading.Lock()
         self._idle_started = None
         self._no_ready_total_sec = 0.0
+        self._priority_outcome_records = self._load_priority_outcome_records()
         self.engine.eval_phase_callback = self._publish_eval_phase
 
     def _publish_eval_phase(self, phase):
@@ -124,6 +143,89 @@ class CentralGPUScheduler:
         except OSError as exc:
             self._scheduler_error = 'Scheduler journal: ' + str(exc)
 
+    def _load_priority_outcome_records(self):
+        """Read the shadow-only outcome index after a restart."""
+        path = self.board.run_dir / "priority_outcomes.jsonl"
+        rows = []
+        try:
+            if path.is_file():
+                for line in path.read_text(encoding="utf-8").splitlines():
+                    if line.strip():
+                        row = json.loads(line)
+                        if isinstance(row, dict):
+                            rows.append(row)
+        except (OSError, ValueError) as exc:
+            self._priority_shadow_error = 'Priority outcome journal: ' + str(exc)
+        return rows
+
+    def _write_priority_sidecar(self, filename, payload):
+        """Append shadow-only audit data; a journal failure never blocks a trial."""
+        try:
+            with self._journal_lock, (self.board.run_dir / filename).open("a", encoding="utf-8") as log:
+                log.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        except Exception as exc:
+            self._priority_shadow_error = f"Priority shadow journal {filename}: {exc}"
+
+    def _record_priority_outcome(self, future, record):
+        """Join a shadow decision to its real outcome without touching prompt data."""
+        try:
+            if future.cancelled():
+                return
+            rec = future.result()
+            from redrsi_serve.candidate_priority import classify_priority_observation
+            classified = classify_priority_observation(rec)
+            outcome = {
+                "record_kind": "outcome",
+                "decision_id": record.get("decision_id", ""),
+                "req_id": record.get("req_id", ""),
+                "proposal_id": record.get("proposal_id", ""),
+                "trial_id": getattr(rec, "trial_id", ""),
+                "seq_id": getattr(rec, "seq_id", None),
+                "fingerprint": getattr(rec, "fingerprint", ""),
+                "semantic_key": record.get("semantic_key", ""),
+                "evidence_version": record.get("evidence_version", ""),
+                "status": getattr(rec, "status", ""),
+                "decision": getattr(rec, "decision", ""),
+                "accepted": bool(getattr(rec, "accepted", False)),
+                "apply_mode": getattr(rec, "apply_mode", ""),
+                "speedup_pct": getattr(rec, "speedup_pct", None),
+                "confirmed": classified["confirmed"],
+                "adoption_path": classified["adoption_path"],
+                "eligible_for_observation": classified["eligible_for_observation"],
+                "success": classified["success"],
+                "outcome_label": classified["outcome_label"],
+                "exclusion_reason": classified["exclusion_reason"],
+                "outcome_ts": time.time(),
+            }
+            self._priority_outcome_records.append(outcome)
+            self._write_priority_sidecar("priority_outcomes.jsonl", outcome)
+        except Exception as exc:
+            self._priority_shadow_error = f"Priority outcome shadow: {exc}"
+
+    def _shadow_reorder_context(self, items, chosen, now):
+        """Return (comparable_hot_pool, fixed_reason, aging_override)."""
+        hot_items = [x for x in items if x.priority < 2]
+        cold_items = [x for x in items if x.priority == 2]
+        aged_hot = [x for x in hot_items if now - x.queued_at >= 60.0]
+        aged_cold = [x for x in cold_items
+                     if now - x.queued_at >= 60.0 and self._hot_evals_since_cold >= 3]
+        aging_override = bool(aged_hot or aged_cold)
+        if aged_hot:
+            return [], "aging_hot", aging_override
+        if aged_cold:
+            return [], "aging_cold", aging_override
+        if any(x.kind == "operator_probe" for x in items) or chosen.kind == "operator_probe":
+            return [], "operator_probe", aging_override
+        if chosen.priority >= 2:
+            return [], "non_hot_native_path", aging_override
+        pool = sorted(
+            [x for x in hot_items if x.kind != "operator_probe"],
+            key=lambda x: (self._estimated_seconds(x), x.seq),
+        )
+        if len(pool) < 2:
+            return [], "insufficient_comparable_candidates", aging_override
+        return pool, "", aging_override
+
     def _publish_queue(self):
         if self._stop_ev.is_set():
             return
@@ -140,6 +242,7 @@ class CentralGPUScheduler:
                             'estimated_service_sec': round(self._estimated_seconds(x), 3)}
                            for x in sorted(items)],
                  'pending_requests': pending, 'observed_service_sec': dict(self._service_costs),
+                 'observed_service_sample_n': dict(self._service_cost_samples),
                  'cpu_prechecks_pending': max(0, pending-len(items)-int(active)),
                  'no_ready_streak_sec': round(idle_sec, 3),
                  'no_ready_total_sec': round(self._no_ready_total_sec+idle_sec, 3),
@@ -151,6 +254,7 @@ class CentralGPUScheduler:
         wall_duration = time.monotonic() - started
         svc_duration = float(measured_eval_sec) if (measured_eval_sec is not None and measured_eval_sec > 0) else wall_duration
         key = self._cost_key(item)
+        self._service_cost_samples[key] = int(self._service_cost_samples.get(key) or 0) + 1
         self._service_costs[key] = round(.7*self._service_costs.get(key, svc_duration)+.3*svc_duration, 4)
         self._last_dispatch_finished = time.monotonic()
         self._event('finished', item, service_sec=svc_duration, wall_sec=wall_duration)
@@ -490,6 +594,86 @@ class CentralGPUScheduler:
                     ready_queue_depth=self._ready_q.qsize(),add_busy_s=time.monotonic()-started)
             future.set_result(result)
 
+    def _observe_priority_shadow(self, items, chosen: _QueuedItem, now: float) -> None:
+        """Record the design §4.4.9 shadow preference; never alter the choice."""
+        if self.priority_mode != "shadow":
+            return
+        try:
+            from redrsi_serve.candidate_priority import build_priority_record, rank_shadow_records
+            decision_id = "pd-" + uuid.uuid4().hex[:16]
+            decision_ts = time.time()
+            pool, fixed_reason, aging_override = self._shadow_reorder_context(items, chosen, now)
+            reorder_opportunity = bool(pool)
+            original_rank = {id(item): rank for rank, item in enumerate(pool, 1)}
+            records = []
+            for item in items:
+                if item.kind == "operator_probe":
+                    continue
+                cost_key = self._cost_key(item)
+                record = build_priority_record(
+                    item.req, self.board, self._estimated_seconds(item),
+                    prior_outcomes=self._priority_outcome_records,
+                    cost_source=(
+                        "scheduler_service_costs_ewma"
+                        if cost_key in self._service_costs else "scheduler_default"
+                    ),
+                    cost_sample_n=int(self._service_cost_samples.get(cost_key) or 0),
+                )
+                record.update(
+                    req_id=item.req.req_id,
+                    decision_id=decision_id,
+                    decision_ts=round(decision_ts, 3),
+                    queue_seq=item.seq,
+                    wait_sec=round(max(0.0, now - item.queued_at), 3),
+                    eligible_for_shadow=bool(reorder_opportunity and id(item) in original_rank),
+                    actual_choice=bool(item is chosen),
+                )
+                if id(item) in original_rank:
+                    record["original_rank"] = original_rank[id(item)]
+                records.append(record)
+            ranked = rank_shadow_records(records) if reorder_opportunity else []
+            shadow_choice_req_id = chosen.req.req_id
+            if reorder_opportunity:
+                top = next((r for r in ranked if int(r.get("shadow_rank") or 0) == 1), None)
+                if top is not None:
+                    shadow_choice_req_id = str(top.get("req_id") or "")
+            shadow_top1_changed = bool(
+                reorder_opportunity and shadow_choice_req_id != chosen.req.req_id
+            )
+            decision_fields = {
+                "decision_id": decision_id,
+                "decision_ts": round(decision_ts, 3),
+                "original_choice_req_id": chosen.req.req_id,
+                "shadow_choice_req_id": shadow_choice_req_id,
+                "shadow_preferred_req_id": shadow_choice_req_id,
+                "actual_choice_req_id": chosen.req.req_id,
+                "reorder_opportunity": reorder_opportunity,
+                "eligible_count": len(pool) if reorder_opportunity else 0,
+                "fixed_reason": fixed_reason,
+                "aging_override": aging_override,
+                "shadow_top1_changed": shadow_top1_changed,
+            }
+            for record in records:
+                record.update(decision_fields)
+            chosen_record = next((r for r in records if r.get("actual_choice")), None)
+            if chosen_record is not None:
+                chosen.priority_record = chosen_record
+                future = getattr(chosen, "fut", None)
+                if future is not None and hasattr(future, "add_done_callback"):
+                    future.add_done_callback(
+                        lambda done_future, saved=chosen_record:
+                        self._record_priority_outcome(done_future, saved)
+                    )
+            for record in records:
+                self._write_priority_sidecar("priority_records.jsonl", record)
+            self._event(
+                "priority_shadow",
+                **decision_fields,
+                candidates=records,
+            )
+        except Exception as exc:  # shadow is observational and must fail open
+            self._event("priority_shadow_error", error=f"{type(exc).__name__}: {exc}")
+
     def _next_ready_item(self) -> _QueuedItem:
         items = [self._ready_q.get(timeout=1.0)]
         while True:
@@ -521,6 +705,7 @@ class CentralGPUScheduler:
             chosen = min(cold_items, key=lambda x: x.seq)
         else:
             chosen = min(items, key=lambda x: (self._estimated_seconds(x), x.seq))
+        self._observe_priority_shadow(items, chosen, now)
         for item in items:
             if item is not chosen:
                 self._ready_q.put(item)

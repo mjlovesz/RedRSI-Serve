@@ -68,6 +68,8 @@ As shown above, **RedRSI-Serve** coordinates four tightly coupled subsystems alo
 
 For long closed-loop RunSpec trials, see [candidate deadlines and adaptive repeats](docs/benchmark_policy.md) (Chinese). Both options are off by default.
 
+Candidate verification order uses a shadow-only [candidate priority policy](docs/CANDIDATE_PRIORITY.md) by default (`--priority-mode shadow`); it records what the ranking would prefer without changing scheduling or any gate. Use `--priority-mode off` to disable that bookkeeping.
+
 RedRSI-Serve's control plane, scheduler, Terminal TUI, and Web Observatory require **zero third-party `pip` packages** (100% Python $\ge 3.9$ standard library) and auto-detect your pod's installed serving Python (`/opt/sglang/bin/python`, `/opt/vllm/bin/python`, Ascend CANN Python, or `python3`).
 
 | Startup Path | Target Environment | LLM API Key? | Entry Command |

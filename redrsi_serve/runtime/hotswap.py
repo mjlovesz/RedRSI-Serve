@@ -819,6 +819,9 @@ class EngineHotSwapMixin:
                     hypothesis=req.hypothesis,
                     quality_result={"accuracy_ok": True, "detail": str(acc_reason)},
                     change_digest=req.normalized_fingerprint(),
+                    parent_ids=(
+                        [req.parent_proposal_id] if getattr(req, "parent_proposal_id", "") else []
+                    ),
                     input_order_digest=str(measurement.get("input_order_digest") or ""),
                     cache_policy=str((op or {}).get("cache_policy") or ""),
                 )
@@ -1002,7 +1005,15 @@ class EngineHotSwapMixin:
                 tel["trial_record"] = _make_trial_record(
                     s2, "MEASURED", "ADOPT", confirm["reason"], phase="adaptive" if adaptive else "confirmation"
                 )
-                tel["trial_record"].update(confirmed=not adaptive or len(s1_windows) > 1, feasible=True)
+                confirmed_now = not adaptive or len(s1_windows) > 1
+                if not confirmed_now:
+                    adoption_path = "adaptive_provisional"
+                elif "first feasible" in str(confirm.get("reason") or "").lower():
+                    adoption_path = "first_feasible"
+                else:
+                    adoption_path = "gain_qualified"
+                tel["trial_record"].update(confirmed=confirmed_now, feasible=True,
+                                           adoption_path=adoption_path)
                 if adaptive:
                     tel["trial_record"]["stopping_rule"] = first["stopping_rule"]
                 result = _commit_candidate(s2["latency_ms"], s2["output_tok_s"])

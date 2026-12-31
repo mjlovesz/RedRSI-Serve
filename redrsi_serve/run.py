@@ -318,7 +318,10 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
             enable_turbo_fusion=(args.agent_mode == "parallel"),
         )
     )
-    scheduler = CentralGPUScheduler(engine=engine, board=board, min_gain_pct=args.min_gain_pct, evolver=evolver)
+    scheduler = CentralGPUScheduler(
+        engine=engine, board=board, min_gain_pct=args.min_gain_pct, evolver=evolver,
+        priority_mode=str(getattr(args, "priority_mode", "off") or "off"),
+    )
     init_roles_list = [r.strip() for r in str(getattr(args, "initial_roles", "") or "").split(",") if r.strip()]
     team_mgr = AgentTeamManager(
         llm=llm,
@@ -451,6 +454,7 @@ def _run_controller_foreground(args: argparse.Namespace, run_dir: pathlib.Path) 
         (run_dir / "search_protocol.json").write_text(json.dumps({
             "benchmark_policy": (board.operating_point or {}).get("benchmark_policy", policy),
             "search_started_ts": time.time(), "agent_mode": args.agent_mode,
+            "candidate_priority_mode": scheduler.priority_mode,
             "cold_only_runtime": cold_only,
             "engine_internal_only": board.engine_internal_only,
             "reference_pack_sha256": engine.reference_pack_sha256,
@@ -899,6 +903,8 @@ def _build_parser() -> argparse.ArgumentParser:
     runtime_mode.add_argument("--weight-resident-only", action="store_true", help="Explicitly lock search to weight-resident hot swaps only")
     runtime_mode.add_argument("--force-cold-restart", action="store_true", help="Disable hot updates and restart the engine for every candidate that passes preflight, preserving agent mode")
     p_start.add_argument("--min-gain-pct", type=float, default=0.35, help="Minimum end-to-end throughput gain percentage required to promote a candidate (default: 0.35)")
+    p_start.add_argument("--priority-mode", choices=["off", "shadow"], default="shadow",
+                         help="Candidate-priority policy; shadow records the design §4.4.9 suggested order without changing scheduling (default: shadow)")
     p_start.add_argument("--reference-pack", default="", help="Reuse frozen exact inputs and numerical tolerances; never recalibrate against candidate")
     p_start.add_argument("--engine-env-json", default="", help="Explicit initial native-engine environment overrides")
     p_start.add_argument("--bootstrap-evidence", default="", help="Continue matching failed startup investigation from a prior bootstrap attempt directory")

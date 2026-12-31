@@ -69,6 +69,8 @@
 
 如果全量压测耗时较长，可按需启用[候选压测超时与自适应复测](docs/benchmark_policy.md)。两个开关默认关闭。
 
+候选验证顺序默认启用只记录、不改变调度的[候选优先级策略](docs/CANDIDATE_PRIORITY.md)（`--priority-mode shadow`）；传入 `--priority-mode off` 可关闭记录。排序不改变任何质量、SLO 或采纳门槛。
+
 RedRSI-Serve 核心控制面、调度器、终端 TUI 与网页可视化面板 **零第三方 `pip` 依赖**（纯 Python $\ge 3.9$ 标准库即可运行），并自动探测 Pod 内置推理 Python 环境（如 `/opt/sglang/bin/python`、`/opt/vllm/bin/python`、昇腾 CANN Python 或 `python3`）。
 
 | 启动路线 | 适用环境 | 是否需要大模型 API Key | 一行入口命令 |
